@@ -107,8 +107,12 @@ fn timeline_text(event_name: Option<&str>, delta: Option<&str>, data: &str, done
     let mut text = match (event_name, delta) {
         (Some(name), Some(delta)) => format!("{name} · {delta}"),
         (Some(name), None) => name.to_string(),
-        (None, _) => data.replace('\n', " "),
+        (None, _) => data.to_string(),
     };
+    // One visual line per row: an explicit `\n` stays a hard break even with
+    // `nowrap` (which only stops width wrapping), grows the text past the
+    // uniform_list stride, and bleeds onto the neighboring row.
+    text = text.replace(['\n', '\r'], " ");
     if text.chars().count() > 160 {
         text = text.chars().take(160).collect();
         text.push('…');
@@ -1050,5 +1054,40 @@ impl Render for Workspace {
                 ),
             )
             .child(self.render_status_bar(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timeline_text;
+
+    /// Regression: delta summaries with embedded newlines must flatten to one
+    /// line — an explicit `\n` breaks the line even under `nowrap`, grows the
+    /// row past the uniform_list stride, and overlaps the next row.
+    #[test]
+    fn timeline_summaries_stay_one_line() {
+        let text = timeline_text(
+            Some("response.output_text.delta"),
+            Some("para one\npara two\r\nthree"),
+            "",
+            false,
+        );
+        assert_eq!(
+            text,
+            "response.output_text.delta · para one para two  three"
+        );
+        assert!(!text.contains('\n') && !text.contains('\r'));
+
+        let text = timeline_text(None, None, "a\nb", false);
+        assert_eq!(text, "a b");
+    }
+
+    #[test]
+    fn timeline_summary_truncates_and_done() {
+        let long = "x".repeat(200);
+        let text = timeline_text(None, None, &long, false);
+        assert_eq!(text.chars().count(), 161);
+        assert!(text.ends_with('…'));
+        assert_eq!(timeline_text(None, None, "", true), "[DONE]");
     }
 }

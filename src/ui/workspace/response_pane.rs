@@ -172,6 +172,9 @@ impl Workspace {
                     let row = &rows[ix];
                     h_flex()
                         .h(px(24.))
+                        // uniform_list strides rows at a fixed height; a row
+                        // must never paint outside its box.
+                        .overflow_hidden()
                         .items_center()
                         .gap_2()
                         .px_3()
