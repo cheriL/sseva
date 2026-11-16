@@ -16,7 +16,7 @@ use async_channel::Sender;
 
 use super::error::RunError;
 use super::protocol::{Protocol, StreamItem};
-use super::request::BuiltRequest;
+use super::request::{BuiltRequest, parse_models_body};
 use super::sse::{SseEvent, SseParser};
 
 /// What the worker reports back. `elapsed_ms` is measured from run start
@@ -162,6 +162,44 @@ fn run(
     let _ = tx.send_blocking(RunnerEvent::Done {
         elapsed_ms: elapsed(),
     });
+}
+
+/// One-shot GET of the model list (the connection row's fetch button).
+/// Blocking — run it on a background thread/executor, not the UI thread.
+pub fn fetch_models(url: &str, headers: &[(String, String)]) -> Result<Vec<String>, String> {
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_per_read(Some(READ_TIMEOUT))
+        .build()
+        .new_agent();
+    let mut builder = agent.get(url);
+    for (key, value) in headers {
+        builder = builder.header(key, value);
+    }
+    let response = builder.call().map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let mut body = String::new();
+    let reader = response.into_parts().1.into_reader();
+    reader
+        .take(MAX_ERROR_BODY as u64)
+        .read_to_string(&mut body)
+        .map_err(|e| format!("read: {e}"))?;
+    if !(200..300).contains(&status) {
+        let brief: String = body
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect();
+        return Err(if brief.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status} · {brief}")
+        });
+    }
+    let value: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    Ok(parse_models_body(&value))
 }
 
 /// Send one decoded event. `false` = receiver gone (cancelled): stop.

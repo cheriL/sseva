@@ -30,8 +30,8 @@ use sseva::core::metrics::{MetricsAccumulator, Usage};
 use sseva::core::protocol::chat::ChatCompletions;
 use sseva::core::protocol::responses::Responses;
 use sseva::core::protocol::{Protocol, ProtocolKind, StreamItem};
-use sseva::core::request::build_request;
-use sseva::core::runner::{RunnerEvent, spawn_run};
+use sseva::core::request::{AuthHeaderKind, build_request, models_url, request_headers};
+use sseva::core::runner::{self, RunnerEvent, spawn_run};
 use sseva::core::settings::{Settings, ThemeChoice};
 
 // ⌘R / ctrl-R: send the selected request again.
@@ -153,6 +153,10 @@ pub struct Workspace {
     pub(crate) raw_json_error: Option<String>,
     /// True for ~1.2s after Copy-as-cURL (icon flash feedback).
     pub(crate) copied_curl: bool,
+    /// Models from the last /v1/models fetch (connection-row model dropdown).
+    pub(crate) model_options: Vec<String>,
+    /// Last fetch-models error (shown in the dropdown while set).
+    pub(crate) model_fetch_error: Option<String>,
     /// Current/last run (Send starts one; Stop cancels).
     pub(crate) run: Option<RunState>,
     /// Run history (history.jsonl, newest first).
@@ -203,8 +207,9 @@ impl Workspace {
                 .masked(true)
         });
 
-        // Write-through: connection-row edits land in the selected doc + library.json.
-        for input in [&host_input, &auth_input] {
+        // Write-through: connection-row edits (host, model, auth) land in the
+        // selected doc + library.json.
+        for input in [&host_input, &model_input, &auth_input] {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) && this.apply_conn_edits(cx) {
                     this.library.save();
@@ -213,9 +218,8 @@ impl Workspace {
             .detach();
         }
 
-        // Params form inputs incl. model (validate → inline error styling;
-        // unparseable text never lands in the doc). Write-through like the
-        // connection row.
+        // Params form inputs (validate → inline error styling; unparseable text
+        // never lands in the doc). Write-through like the connection row.
         let temperature_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("default")
@@ -233,7 +237,6 @@ impl Workspace {
         });
         let stop_input = cx.new(|cx| InputState::new(window, cx).placeholder("a, b"));
         for input in [
-            &model_input,
             &temperature_input,
             &top_p_input,
             &max_tokens_input,
@@ -288,6 +291,8 @@ impl Workspace {
             raw_json_editor,
             raw_json_error: None,
             copied_curl: false,
+            model_options: Vec::new(),
+            model_fetch_error: None,
             run: None,
             history: HistoryStore::load(),
             selected_history: None,
@@ -313,11 +318,13 @@ impl Workspace {
             return false;
         };
         let host = self.host_input.read(cx).value().to_string();
+        let model = self.model_input.read(cx).value().to_string();
         let auth = self.auth_input.read(cx).value().to_string();
         let Some(doc) = self.library.doc_mut(&fid, &did) else {
             return false;
         };
         doc.host = host;
+        doc.model = model;
         doc.auth = auth;
         true
     }
@@ -355,6 +362,62 @@ impl Workspace {
             }
             cx.notify();
         }
+    }
+
+    /// Write a picked/fetched model into the input and the doc.
+    pub(crate) fn set_model(&mut self, model: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.model_input
+            .update(cx, |s, cx| s.set_value(model.to_string(), window, cx));
+        if self.apply_conn_edits(cx) {
+            self.library.save();
+        }
+        cx.notify();
+    }
+
+    /// Switch which header carries the API key (Headers tab auth row).
+    pub(crate) fn set_auth_kind(
+        &mut self,
+        kind: AuthHeaderKind,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((fid, did)) = self.selected.clone()
+            && let Some(doc) = self.library.doc_mut(&fid, &did)
+            && doc.auth_header != kind
+        {
+            doc.auth_header = kind;
+            self.library.save();
+            cx.notify();
+        }
+    }
+
+    /// Fetch the model list (GET {host}/v1/models) on a background thread;
+    /// the dropdown offers the result.
+    pub(crate) fn fetch_models(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.selected_doc().cloned() else {
+            return;
+        };
+        let url = models_url(&doc.host);
+        let headers = request_headers(doc.auth_header, &doc.auth, &doc.headers);
+        self.model_fetch_error = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { runner::fetch_models(&url, &headers) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(models) => this.model_options = models,
+                    Err(error) => {
+                        this.model_options.clear();
+                        this.model_fetch_error = Some(error);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_auth_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -545,11 +608,9 @@ impl Workspace {
         let Some(entry) = self.history.get(entry_id).cloned() else {
             return;
         };
-        let auth = self
-            .library
-            .find_doc(&entry.doc_id)
-            .map(|doc| doc.auth.clone())
-            .unwrap_or_default();
+        let live_auth = self.library.find_doc(&entry.doc_id);
+        let auth = live_auth.map(|doc| doc.auth.clone()).unwrap_or_default();
+        let auth_header = live_auth.map(|doc| doc.auth_header).unwrap_or_default();
         let doc = RequestDoc {
             id: entry.doc_id,
             name: entry.doc_name,
@@ -557,6 +618,7 @@ impl Workspace {
             host: entry.host,
             model: entry.model,
             auth,
+            auth_header,
             params: entry.params,
             messages: entry.messages,
             headers: entry.headers,
@@ -567,15 +629,7 @@ impl Workspace {
     /// One send path for Send / ⌘R / history re-run. `doc` is the exact
     /// snapshot to run (kept on the RunState for the history entry).
     fn start_run(&mut self, doc: RequestDoc, cx: &mut Context<Self>) {
-        let request = build_request(
-            doc.protocol,
-            &doc.host,
-            &doc.auth,
-            &doc.headers,
-            &doc.model,
-            &doc.messages,
-            &doc.params,
-        );
+        let request = build_request(&doc);
         let protocol: Box<dyn Protocol> = match doc.protocol {
             ProtocolKind::ChatCompletions => Box::new(ChatCompletions),
             ProtocolKind::Responses => Box::new(Responses),

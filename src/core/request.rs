@@ -48,6 +48,36 @@ fn default_stream() -> bool {
     true
 }
 
+/// Which header carries the API key (the Headers tab's built-in auth row).
+/// `Authorization` uses the Bearer scheme; the others send the key as-is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthHeaderKind {
+    #[default]
+    Authorization,
+    XApiKey,
+    ApiKey,
+}
+
+impl AuthHeaderKind {
+    /// Header name (also the dropdown label).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthHeaderKind::Authorization => "Authorization",
+            AuthHeaderKind::XApiKey => "x-api-key",
+            AuthHeaderKind::ApiKey => "api-key",
+        }
+    }
+
+    /// Header value for a raw key.
+    pub fn value_for(self, key: &str) -> String {
+        match self {
+            AuthHeaderKind::Authorization => format!("Bearer {}", key.trim()),
+            AuthHeaderKind::XApiKey | AuthHeaderKind::ApiKey => key.trim().to_string(),
+        }
+    }
+}
+
 impl Default for GenParams {
     fn default() -> Self {
         Self {
@@ -100,6 +130,7 @@ pub struct BuiltRequest {
 /// Assemble the full Chat Completions request from a request doc's parts.
 pub fn chat_completions_request(
     host: &str,
+    auth_kind: AuthHeaderKind,
     auth: &str,
     custom: &[super::library::HeaderRow],
     model: &str,
@@ -108,7 +139,7 @@ pub fn chat_completions_request(
 ) -> BuiltRequest {
     BuiltRequest {
         url: chat_completions_url(host),
-        headers: request_headers(auth, custom),
+        headers: request_headers(auth_kind, auth, custom),
         body: serde_json::to_string(&chat_completions_body(model, messages, params))
             .unwrap_or_default(),
     }
@@ -129,9 +160,14 @@ pub fn chat_completions_url(host: &str) -> String {
     }
 }
 
-/// Final request headers: auth (when set) + content type + enabled custom rows.
-/// A custom row with a built-in key replaces the built-in.
-pub fn request_headers(auth: &str, custom: &[super::library::HeaderRow]) -> Vec<(String, String)> {
+/// Final request headers: the auth header (when a key is set), content type,
+/// and enabled custom rows. A custom row with a built-in key replaces the
+/// built-in.
+pub fn request_headers(
+    auth_kind: AuthHeaderKind,
+    auth: &str,
+    custom: &[super::library::HeaderRow],
+) -> Vec<(String, String)> {
     let custom_keys = || {
         custom
             .iter()
@@ -139,8 +175,10 @@ pub fn request_headers(auth: &str, custom: &[super::library::HeaderRow]) -> Vec<
             .map(|h| h.key.trim().to_ascii_lowercase())
     };
     let mut headers = Vec::new();
-    if !auth.trim().is_empty() && !custom_keys().any(|k| k == "authorization") {
-        headers.push(("Authorization".into(), format!("Bearer {}", auth.trim())));
+    if !auth.trim().is_empty()
+        && !custom_keys().any(|k| k == auth_kind.as_str().to_ascii_lowercase())
+    {
+        headers.push((auth_kind.as_str().into(), auth_kind.value_for(auth)));
     }
     if !custom_keys().any(|k| k == "content-type") {
         headers.push(("Content-Type".into(), "application/json".into()));
@@ -264,6 +302,7 @@ pub fn responses_body(model: &str, messages: &[DraftMessage], params: &GenParams
 /// Assemble the full Responses request from a request doc's parts.
 pub fn responses_request(
     host: &str,
+    auth_kind: AuthHeaderKind,
     auth: &str,
     custom: &[super::library::HeaderRow],
     model: &str,
@@ -272,7 +311,7 @@ pub fn responses_request(
 ) -> BuiltRequest {
     BuiltRequest {
         url: responses_url(host),
-        headers: request_headers(auth, custom),
+        headers: request_headers(auth_kind, auth, custom),
         body: serde_json::to_string(&responses_body(model, messages, params)).unwrap_or_default(),
     }
 }
@@ -387,22 +426,66 @@ pub fn build_body(
     }
 }
 
-/// Full request for the doc's protocol.
-pub fn build_request(
-    kind: ProtocolKind,
-    host: &str,
-    auth: &str,
-    custom: &[super::library::HeaderRow],
-    model: &str,
-    messages: &[DraftMessage],
-    params: &GenParams,
-) -> BuiltRequest {
-    match kind {
-        ProtocolKind::ChatCompletions => {
-            chat_completions_request(host, auth, custom, model, messages, params)
-        }
-        ProtocolKind::Responses => responses_request(host, auth, custom, model, messages, params),
+/// Full request for a request doc's protocol.
+pub fn build_request(doc: &super::library::RequestDoc) -> BuiltRequest {
+    match doc.protocol {
+        ProtocolKind::ChatCompletions => chat_completions_request(
+            &doc.host,
+            doc.auth_header,
+            &doc.auth,
+            &doc.headers,
+            &doc.model,
+            &doc.messages,
+            &doc.params,
+        ),
+        ProtocolKind::Responses => responses_request(
+            &doc.host,
+            doc.auth_header,
+            &doc.auth,
+            &doc.headers,
+            &doc.model,
+            &doc.messages,
+            &doc.params,
+        ),
     }
+}
+
+// ---- model list -----------------------------------------------------------
+
+/// GET URL for the model list (the connection row's fetch-models button).
+/// Same shape rules as the chat/responses URLs.
+pub fn models_url(host: &str) -> String {
+    let host = host.trim();
+    if host.ends_with("/models") {
+        return host.to_string();
+    }
+    let base = host.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    }
+}
+
+/// Model ids out of a `/v1/models` response (`{"data":[{"id":…}]}` or a bare
+/// array), sorted + deduped. Entries without a string `id` are skipped.
+pub fn parse_models_body(body: &Value) -> Vec<String> {
+    let items: &[Value] = if let Value::Array(items) = body {
+        items
+    } else {
+        body.get("data")
+            .and_then(Value::as_array)
+            .map(|items| items.as_slice())
+            .unwrap_or(&[])
+    };
+    let mut ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str))
+        .map(String::from)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// URL for the doc's protocol.

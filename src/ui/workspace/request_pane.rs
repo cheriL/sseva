@@ -23,7 +23,7 @@ use sseva::core::library::{HeaderRow, RequestDoc};
 use sseva::core::presets;
 use sseva::core::protocol::ProtocolKind;
 use sseva::core::request::{
-    DraftMessage, Role, build_body, build_url, parse_body, request_headers,
+    AuthHeaderKind, DraftMessage, Role, build_body, build_url, parse_body, request_headers,
 };
 
 use super::Workspace;
@@ -461,7 +461,7 @@ impl Workspace {
         .unwrap_or_default();
         let command = curl::build(
             &build_url(doc.protocol, &doc.host),
-            &request_headers(&auth, &doc.headers),
+            &request_headers(doc.auth_header, &auth, &doc.headers),
             &body,
         );
         cx.write_to_clipboard(ClipboardItem::new_string(command));
@@ -581,13 +581,15 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Globe)
-                            .dropdown_menu(move |menu, _, _| {
-                                let mut menu = menu;
-                                for preset in presets::HOST_PRESETS {
-                                    let weak = weak.clone();
-                                    let host = preset.host;
-                                    menu =
-                                        menu.item(
+                            .dropdown_menu({
+                                // Keep `weak` alive — the model menu below clones it too.
+                                let weak = weak.clone();
+                                move |menu, _, _| {
+                                    let mut menu = menu;
+                                    for preset in presets::HOST_PRESETS {
+                                        let weak = weak.clone();
+                                        let host = preset.host;
+                                        menu = menu.item(
                                             PopupMenuItem::new(format!(
                                                 "{} · {}",
                                                 preset.name, preset.host
@@ -600,17 +602,18 @@ impl Workspace {
                                                 }
                                             }),
                                         );
+                                    }
+                                    menu
                                 }
-                                menu
                             }),
                     ),
             )
-            // API key: masked by default, eye toggles reveal.
+            // Model: free input + fetch (GET {host}/v1/models) + picked-list menu.
             .child(
                 h_flex()
                     .items_center()
                     .gap_1()
-                    .w(px(220.))
+                    .w(px(260.))
                     .h_8()
                     .px_2()
                     .rounded(px(6.))
@@ -618,24 +621,65 @@ impl Workspace {
                     .border_color(border)
                     .bg(cx.theme().background)
                     .child(
-                        Input::new(&self.auth_input)
+                        Input::new(&self.model_input)
                             .appearance(false)
                             .flex_1()
                             .min_w_0()
                             .h_full(),
                     )
                     .child(
-                        Button::new("auth-visibility")
+                        Button::new("model-fetch")
                             .ghost()
                             .xsmall()
-                            .icon(if self.auth_visible {
-                                IconName::Eye
-                            } else {
-                                IconName::EyeOff
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_auth_visible(window, cx);
+                            .flex_shrink_0()
+                            .icon(IconName::RefreshCw)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.fetch_models(cx);
                             })),
+                    )
+                    .child(
+                        Button::new("model-select")
+                            .ghost()
+                            .xsmall()
+                            .flex_shrink_0()
+                            .icon(IconName::ChevronDown)
+                            .dropdown_menu({
+                                let weak = weak.clone();
+                                let options = self.model_options.clone();
+                                let error = self.model_fetch_error.clone();
+                                move |menu, _, _| {
+                                    if options.is_empty() {
+                                        // Informational row only — clicking is a no-op.
+                                        let label = match &error {
+                                            Some(error) => {
+                                                let brief: String =
+                                                    error.chars().take(80).collect();
+                                                SharedString::from(brief)
+                                            }
+                                            None => SharedString::from("no models fetched yet"),
+                                        };
+                                        return menu.item(
+                                            PopupMenuItem::new(label).on_click(|_, _, _| {}),
+                                        );
+                                    }
+                                    let mut menu = menu;
+                                    for model in &options {
+                                        let weak = weak.clone();
+                                        let model = model.clone();
+                                        menu =
+                                            menu.item(PopupMenuItem::new(model.clone()).on_click(
+                                                move |_, window, cx| {
+                                                    if let Some(this) = weak.upgrade() {
+                                                        this.update(cx, |this, cx| {
+                                                            this.set_model(&model, window, cx);
+                                                        });
+                                                    }
+                                                },
+                                            ));
+                                    }
+                                    menu
+                                }
+                            }),
                     ),
             )
             .child(if self.is_streaming() {
@@ -768,10 +812,6 @@ impl Workspace {
             .overflow_y_scrollbar()
             .py_2()
             .child(
-                self.param_row("model", cx)
-                    .child(Input::new(&self.model_input).w(px(220.))),
-            )
-            .child(
                 self.param_row("temperature", cx)
                     .child(Input::new(&self.temperature_input).w(px(120.))),
             )
@@ -799,16 +839,109 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Headers tab: the built-in auth row (header-name dropdown + masked key)
+    /// above the custom rows.
     fn render_headers(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.header_rows.is_empty() {
-            return self.empty_pane(IconName::List, cx).into_any_element();
-        }
+        let weak = cx.entity().downgrade();
+        let auth_kind = self
+            .selected_doc()
+            .map(|doc| doc.auth_header)
+            .unwrap_or_default();
+
+        let mut list = v_flex().flex_1().min_h_0().overflow_y_scrollbar().py_2();
+
+        // Auth row: the key dropdown picks the header (Authorization = Bearer
+        // scheme, the others send the key as-is); value stays masked with the
+        // eye toggle. An empty key sends no auth header at all.
+        list =
+            list.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_1()
+                    .child(
+                        Icon::new(IconName::KeyRound)
+                            .text_size(px(14.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        Button::new("auth-header-kind")
+                            .outline()
+                            .w(px(180.))
+                            .label(auth_kind.as_str())
+                            .icon(IconName::ChevronDown)
+                            .dropdown_menu({
+                                let weak = weak.clone();
+                                move |menu, _, _| {
+                                    let weak_a = weak.clone();
+                                    let weak_b = weak.clone();
+                                    let weak_c = weak.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(AuthHeaderKind::Authorization.as_str())
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(this) = weak_a.upgrade() {
+                                                    this.update(cx, |this, cx| {
+                                                        this.set_auth_kind(
+                                                            AuthHeaderKind::Authorization,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(AuthHeaderKind::XApiKey.as_str())
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(this) = weak_b.upgrade() {
+                                                    this.update(cx, |this, cx| {
+                                                        this.set_auth_kind(
+                                                            AuthHeaderKind::XApiKey,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(AuthHeaderKind::ApiKey.as_str())
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(this) = weak_c.upgrade() {
+                                                    this.update(cx, |this, cx| {
+                                                        this.set_auth_kind(
+                                                            AuthHeaderKind::ApiKey,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                }
+                            }),
+                    )
+                    .child(Input::new(&self.auth_input).flex_1().min_w_0())
+                    .child(
+                        Button::new("auth-visibility")
+                            .ghost()
+                            .xsmall()
+                            .icon(if self.auth_visible {
+                                IconName::Eye
+                            } else {
+                                IconName::EyeOff
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_auth_visible(window, cx);
+                            })),
+                    ),
+            );
+
         let headers = self
             .selected_doc()
             .map(|doc| doc.headers.clone())
             .unwrap_or_default();
-
-        let mut list = v_flex().flex_1().min_h_0().overflow_y_scrollbar().py_2();
         for (index, ((key_input, value_input), header)) in
             self.header_rows.iter().zip(&headers).enumerate()
         {

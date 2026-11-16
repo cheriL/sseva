@@ -5,8 +5,8 @@ use sseva::core::curl;
 use sseva::core::protocol::ProtocolKind;
 use sseva::core::protocol::responses::decode_responses;
 use sseva::core::request::{
-    DraftMessage, GenParams, Role, build_body, build_url, parse_body, parse_responses_body,
-    request_headers, responses_body, responses_url,
+    AuthHeaderKind, DraftMessage, GenParams, Role, build_body, build_url, parse_body,
+    parse_responses_body, request_headers, responses_body, responses_url,
 };
 use sseva::core::sse::SseEvent;
 
@@ -347,7 +347,7 @@ fn curl_export_uses_responses_url() {
     let body = serde_json::to_string(&responses_body("gpt-5.2", &messages, &params)).unwrap();
     let command = curl::build(
         &responses_url("https://api.openai.com"),
-        &request_headers("sk-abc", &[]),
+        &request_headers(AuthHeaderKind::default(), "sk-abc", &[]),
         &body,
     );
     assert!(command.starts_with("curl -N -X POST https://api.openai.com/v1/responses"));

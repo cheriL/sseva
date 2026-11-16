@@ -15,7 +15,7 @@ use sseva::core::protocol::StreamItem;
 use sseva::core::protocol::chat::ChatCompletions;
 use sseva::core::protocol::responses::Responses;
 use sseva::core::request::BuiltRequest;
-use sseva::core::runner::{RunnerEvent, spawn_run};
+use sseva::core::runner::{RunnerEvent, fetch_models, spawn_run};
 
 fn request_for(port: u16) -> BuiltRequest {
     BuiltRequest {
@@ -374,4 +374,42 @@ fn connection_refused_is_transport_error() {
     let event = recv(&rx);
     handle.join().unwrap();
     assert!(matches!(event, RunnerEvent::Failed(RunError::Transport(_))));
+}
+
+#[test]
+fn fetch_models_end_to_end() {
+    let body = r#"{"data":[{"id":"glm-4.7"},{"id":"glm-4.7-flash"},{"id":"glm-4.7"}]}"#;
+    let (port, server) = serve_once(move |stream| {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+    });
+
+    let models = fetch_models(
+        &format!("http://127.0.0.1:{port}/v1/models"),
+        &[("x-api-key".into(), "sk-x".into())],
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(models, ["glm-4.7", "glm-4.7-flash"]);
+}
+
+#[test]
+fn fetch_models_http_error_surfaces() {
+    let body = r#"{"error":{"message":"Invalid API key"}}"#;
+    let (port, server) = serve_once(move |stream| {
+        let head = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+    });
+
+    let error = fetch_models(&format!("http://127.0.0.1:{port}/v1/models"), &[]).unwrap_err();
+    server.join().unwrap();
+    assert!(error.starts_with("HTTP 401"), "got: {error}");
 }

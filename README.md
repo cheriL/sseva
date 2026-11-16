@@ -12,7 +12,11 @@ timeline, tokens/s, and usage.
   `/v1/responses`) spliced after the host. Any OpenAI-compatible host works
   (OpenAI, DeepSeek, GLM, Kimi, Ollama, local mocks).
 - **Request builder**: messages (system/user/assistant), params, custom
-  headers — or edit the raw JSON directly and parse it back into the form.
+  headers with a built-in auth-header row (`Authorization: Bearer` by
+  default; `x-api-key` / `api-key` for Anthropic-style providers) — or edit
+  the raw JSON directly and parse it back into the form.
+- **Model list**: fetch `GET {host}/v1/models` and pick the model from a
+  dropdown, or type it free-form.
 - **Four response views**:
   - **Stream** — the assembled reply, rendered as Markdown with a word
     fade-in effect as chunks arrive (plain-text toggle included).
@@ -32,9 +36,10 @@ timeline, tokens/s, and usage.
 
 - `library.json` stores API keys **in plaintext** in your app-data directory —
   it is your own config store, like Postman's local vault.
-- `history.jsonl` **never** stores the Authorization value. Entries keep the
-  request fields and reference the owning doc; re-run reads the key from the
-  library at send time. Deleting the doc disables re-run for its entries.
+- `history.jsonl` **never** stores the API key (or which header carries it).
+  Entries keep the request fields and reference the owning doc; re-run reads
+  both from the library at send time. Deleting the doc disables re-run for
+  its entries.
 
 ## Build & run
 

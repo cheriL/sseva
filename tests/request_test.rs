@@ -4,8 +4,8 @@ use serde_json::json;
 use sseva::core::curl;
 use sseva::core::library::HeaderRow;
 use sseva::core::request::{
-    DraftMessage, GenParams, Role, chat_completions_body, chat_completions_url,
-    parse_chat_completions_body, request_headers,
+    AuthHeaderKind, DraftMessage, GenParams, Role, chat_completions_body, chat_completions_url,
+    models_url, parse_chat_completions_body, parse_models_body, request_headers,
 };
 
 fn header(key: &str, value: &str, enabled: bool) -> HeaderRow {
@@ -45,7 +45,7 @@ fn url_building() {
 #[test]
 fn header_merge() {
     // No auth → no Authorization header.
-    let headers = request_headers("", &[]);
+    let headers = request_headers(AuthHeaderKind::default(), "", &[]);
     assert_eq!(
         headers,
         vec![("Content-Type".into(), "application/json".into())]
@@ -53,6 +53,7 @@ fn header_merge() {
 
     // Auth + enabled custom rows appended; disabled and empty-key rows dropped.
     let headers = request_headers(
+        AuthHeaderKind::default(),
         "sk-key ",
         &[
             header("X-Trace", "1", true),
@@ -69,7 +70,11 @@ fn header_merge() {
     assert_eq!(headers.len(), 3);
 
     // Custom overrides built-ins by key.
-    let headers = request_headers("sk-key", &[header("content-type", "text/plain", true)]);
+    let headers = request_headers(
+        AuthHeaderKind::default(),
+        "sk-key",
+        &[header("content-type", "text/plain", true)],
+    );
     assert_eq!(
         headers,
         vec![
@@ -77,6 +82,101 @@ fn header_merge() {
             ("content-type".into(), "text/plain".into()),
         ]
     );
+}
+
+#[test]
+fn auth_header_kinds() {
+    // Bearer scheme for Authorization; raw key for the vendor-specific names.
+    assert_eq!(AuthHeaderKind::Authorization.as_str(), "Authorization");
+    assert_eq!(
+        AuthHeaderKind::Authorization.value_for(" sk-x "),
+        "Bearer sk-x"
+    );
+    for (kind, name) in [
+        (AuthHeaderKind::XApiKey, "x-api-key"),
+        (AuthHeaderKind::ApiKey, "api-key"),
+    ] {
+        assert_eq!(kind.as_str(), name);
+        assert_eq!(kind.value_for(" sk-x "), "sk-x");
+        let headers = request_headers(kind, "sk-x", &[]);
+        assert_eq!(headers[0], (name.into(), "sk-x".into()));
+    }
+
+    // A custom row with the auth header's name replaces the built-in.
+    let headers = request_headers(
+        AuthHeaderKind::XApiKey,
+        "sk-x",
+        &[header("X-API-KEY", "custom", true)],
+    );
+    assert_eq!(
+        headers,
+        vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("X-API-KEY".into(), "custom".into()),
+        ]
+    );
+
+    // serde stays snake_case; old library.json defaults to Authorization.
+    assert_eq!(
+        serde_json::to_string(&AuthHeaderKind::XApiKey).unwrap(),
+        "\"x_api_key\""
+    );
+    assert_eq!(
+        serde_json::from_str::<AuthHeaderKind>("\"api_key\"").unwrap(),
+        AuthHeaderKind::ApiKey
+    );
+    assert!(
+        serde_json::from_str::<AuthHeaderKind>("\"nope\"")
+            .unwrap_err()
+            .to_string()
+            .contains("unknown variant")
+    );
+}
+
+#[test]
+fn models_url_building() {
+    assert_eq!(
+        models_url("https://api.openai.com"),
+        "https://api.openai.com/v1/models"
+    );
+    assert_eq!(
+        models_url("https://api.openai.com/"),
+        "https://api.openai.com/v1/models"
+    );
+    assert_eq!(
+        models_url("https://api.openai.com/v1"),
+        "https://api.openai.com/v1/models"
+    );
+    assert_eq!(
+        models_url("http://localhost:11434"),
+        "http://localhost:11434/v1/models"
+    );
+    // Full endpoint passes through untouched.
+    assert_eq!(
+        models_url("https://api.openai.com/v1/models"),
+        "https://api.openai.com/v1/models"
+    );
+}
+
+#[test]
+fn models_parse() {
+    // OpenAI shape: {"data":[{"id":…}]} — sorted + deduped, non-ids skipped.
+    let body = serde_json::json!({
+        "data": [
+            {"id": "gpt-4o", "object": "model"},
+            {"id": "gpt-4o-mini"},
+            {"id": "gpt-4o"},
+            {"object": "model"},
+        ]
+    });
+    assert_eq!(parse_models_body(&body), ["gpt-4o", "gpt-4o-mini"]);
+    // Bare array also accepted; anything else → empty.
+    assert_eq!(
+        parse_models_body(&serde_json::json!(["nope", {"id": "m1"}])),
+        ["m1"]
+    );
+    assert!(parse_models_body(&serde_json::json!({"error": "x"})).is_empty());
+    assert!(parse_models_body(&serde_json::json!("text")).is_empty());
 }
 
 #[test]
@@ -136,7 +236,11 @@ fn curl_export() {
     // Masked variant.
     let masked = curl::build(
         &url,
-        &request_headers(&curl::mask_secret("sk-1234567890"), &doc_headers),
+        &request_headers(
+            AuthHeaderKind::default(),
+            &curl::mask_secret("sk-1234567890"),
+            &doc_headers,
+        ),
         &body,
     );
     assert!(masked.starts_with("curl -N -X POST https://api.deepseek.com/v1/chat/completions"));
@@ -151,7 +255,11 @@ fn curl_export() {
     );
 
     // Real key, values with quotes survive quoting.
-    let real = curl::build(&url, &request_headers("sk-1234567890", &[]), &body);
+    let real = curl::build(
+        &url,
+        &request_headers(AuthHeaderKind::default(), "sk-1234567890", &[]),
+        &body,
+    );
     assert!(real.contains("-H 'Authorization: Bearer sk-1234567890'"));
 }
 
@@ -162,7 +270,7 @@ fn curl_command_parses_back_with_shell_words() {
         r#"{"model":"m","messages":[{"role":"user","content":"it's \"quoted\""}],"stream":true}"#;
     let command = curl::build(
         "https://api.openai.com/v1/chat/completions",
-        &request_headers("sk-abc", &[]),
+        &request_headers(AuthHeaderKind::default(), "sk-abc", &[]),
         body,
     );
     let words = shell_words::split(&command).unwrap();

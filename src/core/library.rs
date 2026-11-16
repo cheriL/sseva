@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     paths,
     protocol::ProtocolKind,
-    request::{DraftMessage, GenParams},
+    request::{AuthHeaderKind, DraftMessage, GenParams},
 };
 
 /// One custom header row. `Authorization`/`Content-Type` are managed by the
@@ -41,6 +41,9 @@ pub struct RequestDoc {
     /// Raw API key, stored as typed (kept verbatim so `{{variable}}` stays renderable).
     #[serde(default)]
     pub auth: String,
+    /// Which header carries the API key (the Headers tab's built-in auth row).
+    #[serde(default)]
+    pub auth_header: AuthHeaderKind,
     #[serde(default)]
     pub params: GenParams,
     #[serde(default)]
@@ -58,6 +61,7 @@ impl RequestDoc {
             host: String::new(),
             model: String::new(),
             auth: String::new(),
+            auth_header: AuthHeaderKind::default(),
             params: GenParams::default(),
             messages: Vec::new(),
             headers: Vec::new(),
@@ -177,6 +181,7 @@ mod tests {
             host: "https://api.open.bigmodel.cn".into(),
             model: "glm-4.7".into(),
             auth: "sk-x".into(),
+            auth_header: AuthHeaderKind::default(),
             params: GenParams {
                 temperature: Some(0.7),
                 ..GenParams::default()
@@ -219,6 +224,7 @@ mod tests {
         let json = serde_json::to_string(&responses_doc).unwrap();
         assert!(json.contains(r#""protocol":"responses""#));
         assert_eq!(doc.auth, "");
+        assert_eq!(doc.auth_header, AuthHeaderKind::Authorization);
         assert_eq!(doc.params, GenParams::default());
         assert!(doc.messages.is_empty());
         assert!(doc.headers.is_empty());
