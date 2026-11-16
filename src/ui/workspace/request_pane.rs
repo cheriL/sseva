@@ -580,13 +580,27 @@ impl Workspace {
                             })),
                     ),
             )
-            .child(
+            .child(if self.is_streaming() {
+                // Send becomes Stop while a run is open.
+                Button::new("stop")
+                    .danger()
+                    .label("Stop")
+                    .icon(IconName::CircleStop)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stop_run(cx);
+                    }))
+                    .into_any_element()
+            } else {
                 Button::new("send")
                     .primary()
                     .label("Send")
                     .icon(IconName::Send)
-                    .disabled(true), // runner pipeline lands in M2
-            )
+                    .disabled(self.selected.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.send_request(window, cx);
+                    }))
+                    .into_any_element()
+            })
     }
 
     fn render_messages_editor(&mut self, cx: &mut Context<Self>) -> AnyElement {

@@ -1,7 +1,7 @@
 # sseva Roadmap
 
-> **Status**: M1 complete — awaiting user review (all request-builder items)
-> **Next**: after M1 review → M2 Chat Completions streaming (ureq runner, Stream/Timeline/Raw/Metrics views, Stop)
+> **Status**: M2 complete — awaiting user review (streaming pipeline, response views, Stop)
+> **Next**: after M2 review → M3 Responses API + Markdown (`protocol/responses.rs`, TextView rendering)
 >
 > Working rules: check items off as they land (hard DoD); scope changes get recorded in the Change log with a date. See AGENTS.md for design constraints and architecture.
 
@@ -33,12 +33,12 @@
 - [x] `tests/request_test.rs` (url building, header merge, parse round-trip, cURL export + shell-words re-parse)
 
 ### M2 — Chat Completions streaming
-- [ ] ureq runner pipeline + Stop (triple-cancel mechanism)
-- [ ] Stream view (assembled text, markdown toggle)
-- [ ] Events view (timestamped raw lines, virtualized)
-- [ ] Metrics view (TTFT / total / chunk count / tokens per s / usage or `est.`)
-- [ ] HTTP + provider JSON error rendering
-- [ ] `tests/{sse,metrics,runner}_test.rs` green (byte-split feeds, CRLF, `[DONE]`, in-process TcpListener mock incl. cancel)
+- [x] ureq runner pipeline + Stop (triple-cancel mechanism) (2026-11-16; worker thread → async-channel → `cx.spawn` consumer; Send becomes Stop while streaming)
+- [x] Stream view (assembled text, autoscroll) — markdown toggle lands with M3's rendering
+- [x] Events view (timestamped rows, virtualized via `uniform_list`, autoscroll while streaming)
+- [x] Metrics view (TTFT / total / chunks / tokens per s / usage or `est.` badge)
+- [x] HTTP + provider JSON error rendering (danger banner with status · message; body in Raw)
+- [x] `tests/{sse,metrics,runner}_test.rs` green (byte-split feeds, CRLF, `[DONE]`, in-process TcpListener mock incl. cancel ×2 + refused)
 
 ### M3 — Responses API + Markdown
 - [ ] `protocol/responses.rs` (typed event decode → StreamItem)
@@ -69,6 +69,7 @@
 - Collection sharing / import-export
 
 ## Change log
+- 2026-11-16: M2 complete. Core: `sse.rs` (incremental parser: CRLF/LF, multi-line data, comments, EOF flush), `protocol/{mod,chat}.rs` (`Protocol::decode` trait + Chat Completions decoder incl. non-streaming `message.content` and mid-stream `error.message`), `metrics.rs` (ms-in accumulator, chars/4 `est.`), `error.rs`, `runner.rs` (ureq 3 on a std thread, `http_status_as_error(false)`, `timeout_per_read(60s)`, triple cancel). `stream_options.include_usage` is sent when streaming. UI: third impl block `ui/workspace/response_pane.rs` (Stream/Timeline/Raw/Metrics + failure banner), RunState lives on Workspace, Send↔Stop swap, live status bar (dot + `streaming · 3.2s · 12.4 tok/s` style). Caps: text/raw ≤ 2 MiB, timeline ≤ 10000. Deps: ureq 3, async-channel 2. `scripts/mock_sse.py` for manual runs.
 - 2026-11-16: M1 complete. Messages/Params/Headers editors + Raw JSON + Copy-as-cURL landed. UI split: `ui/workspace.rs` (root, sidebar, library state) + `ui/workspace/request_pane.rs` (request pane impl block on the same Workspace entity). Editor entities are index-aligned with the doc and rebuilt on selection change / structural edits / tab entry; raw JSON is source of truth while its tab is open (live parse → doc; invalid text shows an inline error and never touches the doc). New core: `chat_completions_url/headers`, `parse_chat_completions_body`, `core/curl.rs` (POSIX quoting, `mask_secret`). gpui-kit now uses the `syntect` feature (JSON highlighting in the raw editor); shell-words added as a dev-dependency to prove the exported cURL re-parses.
 - 2026-11-16: Auth editor landed: key input masked by default (`InputState::masked`), eye/eye-off toggle inside a host-style composite field, reveal state is per-session only.
 - 2026-11-16: Host combobox landed: `core/presets.rs` (6 vendor presets incl. mock_sse localhost:8787), host control = Input + chevron `dropdown_menu` (kit `Combobox` rejected — selection-only, free text would be lost), picked preset writes through to the doc. Strings stay raw for V2 `{{variable}}`.

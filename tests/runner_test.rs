@@ -1,0 +1,289 @@
+//! Runner end-to-end against an in-process TcpListener mock (handwritten
+//! HTTP): happy stream, HTTP error, cancel-by-flag, cancel-by-drop, refused.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use async_channel::{Receiver, unbounded};
+
+use sseva::core::error::RunError;
+use sseva::core::protocol::StreamItem;
+use sseva::core::protocol::chat::ChatCompletions;
+use sseva::core::request::BuiltRequest;
+use sseva::core::runner::{RunnerEvent, spawn_run};
+
+fn request_for(port: u16) -> BuiltRequest {
+    BuiltRequest {
+        url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: r#"{"model":"m","messages":[],"stream":true}"#.into(),
+    }
+}
+
+/// Serve exactly one HTTP request; `respond` writes the raw response bytes.
+fn serve_once(respond: impl FnOnce(&mut TcpStream) + Send + 'static) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        drain_request(&mut stream);
+        respond(&mut stream);
+    });
+    (port, handle)
+}
+
+/// Read the request head + body so the client is never blocked on write.
+fn drain_request(stream: &mut TcpStream) {
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut buf).unwrap();
+        seen.extend_from_slice(&buf[..n]);
+        let Some(head_end) = seen.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&seen[..head_end]).to_string();
+        let content_length = head
+            .lines()
+            .find_map(|l| {
+                let (key, value) = l.split_once(':')?;
+                key.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        if seen.len() >= head_end + 4 + content_length {
+            return;
+        }
+    }
+}
+
+/// SSE response head with chunked transfer encoding.
+fn sse_head(stream: &mut TcpStream) {
+    stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .unwrap();
+}
+
+fn write_chunk(stream: &mut TcpStream, payload: &str) {
+    stream
+        .write_all(format!("{:x}\r\n{payload}\r\n", payload.len()).as_bytes())
+        .unwrap();
+}
+
+fn end_chunks(stream: &mut TcpStream) {
+    stream.write_all(b"0\r\n\r\n").unwrap();
+}
+
+/// Stream deltas forever-ish (until the client goes away), `delay` apart.
+fn stream_forever(stream: &mut TcpStream, delay: Duration) {
+    sse_head(stream);
+    let payload = r#"data: {"choices":[{"delta":{"content":"x"}}]}"#.to_string() + "\n\n";
+    for _ in 0..500 {
+        if !stream
+            .write_all(format!("{:x}\r\n{payload}\r\n", payload.len()).as_bytes())
+            .is_ok()
+        {
+            break;
+        }
+        std::thread::sleep(delay);
+    }
+}
+
+fn data_event(delta: &str) -> String {
+    format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{delta}\"}}}}]}}\n\n")
+}
+
+/// try_recv with a deadline (async-channel has no blocking-with-timeout).
+fn recv(rx: &Receiver<RunnerEvent>) -> RunnerEvent {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match rx.try_recv() {
+            Ok(event) => return event,
+            Err(_) if Instant::now() > deadline => panic!("recv timed out"),
+            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
+fn recv_until_done(rx: &Receiver<RunnerEvent>) -> Vec<RunnerEvent> {
+    let mut events = Vec::new();
+    loop {
+        match recv(rx) {
+            event @ RunnerEvent::Done { .. } => {
+                events.push(event);
+                return events;
+            }
+            event => events.push(event),
+        }
+    }
+}
+
+#[test]
+fn happy_stream_end_to_end() {
+    let (port, server) = serve_once(|stream| {
+        sse_head(stream);
+        write_chunk(
+            stream,
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        write_chunk(stream, &data_event("Hello "));
+        std::thread::sleep(Duration::from_millis(50));
+        write_chunk(stream, &data_event("world"));
+        write_chunk(
+            stream,
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+        );
+        write_chunk(stream, "data: [DONE]\n\n");
+        end_chunks(stream);
+    });
+
+    let (tx, rx) = unbounded();
+    let handle = spawn_run(
+        request_for(port),
+        ChatCompletions,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        tx,
+    );
+    let events = recv_until_done(&rx);
+    handle.join().unwrap();
+    server.join().unwrap();
+
+    let RunnerEvent::Started { status, headers } = &events[0] else {
+        panic!("first event must be Started: {:?}", events[0]);
+    };
+    assert_eq!(*status, 200);
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "content-type" && v.contains("event-stream"))
+    );
+
+    // Deltas carry text; TTFT reflects the server delay; usage + [DONE] decode.
+    let deltas: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunnerEvent::Sse { items, .. } => items.iter().find_map(|i| match i {
+                StreamItem::Delta(t) => Some(t.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, ["Hello ", "world"]);
+    // TTFT = first event carrying text; the role chunk arrives immediately.
+    let first_delta_elapsed = events
+        .iter()
+        .find_map(|e| match e {
+            RunnerEvent::Sse {
+                elapsed_ms, items, ..
+            } if items.iter().any(|i| matches!(i, StreamItem::Delta(_))) => Some(*elapsed_ms),
+            _ => None,
+        })
+        .unwrap();
+    assert!(first_delta_elapsed >= 50, "ttft {first_delta_elapsed}ms");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RunnerEvent::Sse { items, .. } if items.contains(&StreamItem::Usage {
+            prompt_tokens: Some(5),
+            completion_tokens: Some(2),
+        })
+    )));
+}
+
+#[test]
+fn http_error_body_surfaces() {
+    let body = r#"{"error":{"message":"Invalid API key","type":"invalid_request_error"}}"#;
+    let (port, server) = serve_once(move |stream| {
+        let head = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+    });
+
+    let (tx, rx) = unbounded();
+    let handle = spawn_run(
+        request_for(port),
+        ChatCompletions,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        tx,
+    );
+    let event = recv(&rx);
+    handle.join().unwrap();
+    server.join().unwrap();
+
+    assert_eq!(
+        event,
+        RunnerEvent::Failed(RunError::Http {
+            status: 401,
+            body: body.to_string()
+        })
+    );
+    assert_eq!(
+        RunError::Http {
+            status: 401,
+            body: body.to_string()
+        }
+        .summary(),
+        "401 · Invalid API key"
+    );
+}
+
+#[test]
+fn cancel_flag_stops_worker_between_reads() {
+    // Server keeps sending every 20ms; the worker checks the flag between reads.
+    let (port, server) = serve_once(|stream| stream_forever(stream, Duration::from_millis(20)));
+
+    let (tx, rx) = unbounded();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handle = spawn_run(request_for(port), ChatCompletions, true, cancel.clone(), tx);
+    assert!(matches!(recv(&rx), RunnerEvent::Started { .. }));
+    assert!(matches!(recv(&rx), RunnerEvent::Sse { .. }));
+    cancel.store(true, Ordering::Relaxed);
+    handle.join().unwrap(); // exits on the next read tick
+    server.join().unwrap();
+}
+
+#[test]
+fn dropping_receiver_cancels_worker() {
+    let (port, server) = serve_once(|stream| stream_forever(stream, Duration::from_millis(20)));
+
+    let (tx, rx) = unbounded();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handle = spawn_run(request_for(port), ChatCompletions, true, cancel, tx);
+    assert!(matches!(recv(&rx), RunnerEvent::Started { .. }));
+    drop(rx); // simulates the UI dropping the consumer Task
+    handle.join().unwrap(); // send fails on the next chunk
+    server.join().unwrap();
+}
+
+#[test]
+fn connection_refused_is_transport_error() {
+    // Bind to get a free port, then close the listener.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let (tx, rx) = unbounded();
+    let handle = spawn_run(
+        request_for(port),
+        ChatCompletions,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        tx,
+    );
+    let event = recv(&rx);
+    handle.join().unwrap();
+    assert!(matches!(event, RunnerEvent::Failed(RunError::Transport(_))));
+}

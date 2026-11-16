@@ -1,6 +1,11 @@
 pub mod curl;
+pub mod error;
 pub mod library;
+pub mod metrics;
 pub mod paths;
 pub mod presets;
+pub mod protocol;
 pub mod request;
+pub mod runner;
 pub mod settings;
+pub mod sse;

@@ -60,7 +60,7 @@ impl Default for GenParams {
     }
 }
 
-/// Chat Completions request body from draft data (Raw JSON preview now; the runner reuses it in M2).
+/// Chat Completions request body from draft data (Raw JSON preview and the runner).
 pub fn chat_completions_body(model: &str, messages: &[DraftMessage], params: &GenParams) -> Value {
     let mut body = json!({
         "model": model,
@@ -82,7 +82,36 @@ pub fn chat_completions_body(model: &str, messages: &[DraftMessage], params: &Ge
     if !params.stop.is_empty() {
         body["stop"] = json!(params.stop);
     }
+    if params.stream {
+        // Ask the provider for a usage chunk so Metrics can show exact tokens.
+        body["stream_options"] = json!({ "include_usage": true });
+    }
     body
+}
+
+/// Everything the runner needs to execute one request.
+#[derive(Clone, Debug)]
+pub struct BuiltRequest {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// Assemble the full Chat Completions request from a request doc's parts.
+pub fn chat_completions_request(
+    host: &str,
+    auth: &str,
+    custom: &[super::library::HeaderRow],
+    model: &str,
+    messages: &[DraftMessage],
+    params: &GenParams,
+) -> BuiltRequest {
+    BuiltRequest {
+        url: chat_completions_url(host),
+        headers: chat_completions_headers(auth, custom),
+        body: serde_json::to_string(&chat_completions_body(model, messages, params))
+            .unwrap_or_default(),
+    }
 }
 
 /// POST URL for Chat Completions from a base host. A full endpoint or a host
@@ -251,5 +280,20 @@ mod tests {
         for key in ["temperature", "top_p", "max_tokens", "stop"] {
             assert!(body.get(key).is_none(), "{key} should be absent");
         }
+    }
+
+    #[test]
+    fn stream_options_only_when_streaming() {
+        let mut params = GenParams::default();
+        assert_eq!(
+            chat_completions_body("m", &[], &params)["stream_options"]["include_usage"],
+            true
+        );
+        params.stream = false;
+        assert!(
+            chat_completions_body("m", &[], &params)
+                .get("stream_options")
+                .is_none()
+        );
     }
 }

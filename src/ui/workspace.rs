@@ -3,8 +3,12 @@
 //! from `request_pane.rs` (same `Workspace` type, split for file size).
 
 mod request_pane;
+mod response_pane;
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::theme::ThemeMode;
@@ -15,12 +19,17 @@ use gpui_kit::component::{
     input::{EditorState, Input, InputEvent, InputState, TextareaState},
     resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
-    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use sseva::core::error::RunError;
 use sseva::core::library::{Folder, Library, RequestDoc};
+use sseva::core::metrics::{MetricsAccumulator, Usage};
+use sseva::core::protocol::StreamItem;
+use sseva::core::protocol::chat::ChatCompletions;
+use sseva::core::request::chat_completions_request;
+use sseva::core::runner::{RunnerEvent, spawn_run};
 use sseva::core::settings::{Settings, ThemeChoice};
 
 /// Inline rename target in the sidebar (folder row or a doc inside it).
@@ -29,6 +38,76 @@ pub(crate) struct RenameState {
     /// `None` = renaming the folder itself.
     doc_id: Option<String>,
     input: Entity<InputState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunStatus {
+    Streaming,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// One Timeline-view row (per SSE data event).
+#[derive(Clone)]
+pub(crate) struct TimelineRow {
+    pub elapsed_ms: u64,
+    /// `[DONE]` marker row.
+    pub done: bool,
+    /// Event summary (first line of data, truncated).
+    pub text: String,
+}
+
+/// Live run state, fed by the runner consumer loop. Caps per AGENTS.md:
+/// assembled text + raw ≤ 2 MiB, timeline ≤ 10000 rows.
+pub(crate) struct RunState {
+    pub status: RunStatus,
+    pub response_status: Option<u16>,
+    pub response_headers: Vec<(String, String)>,
+    /// Assembled assistant text (deltas).
+    pub text: String,
+    pub text_truncated: bool,
+    /// Raw wire view: response head + SSE event blocks.
+    pub raw: String,
+    pub timeline: Vec<TimelineRow>,
+    pub metrics: MetricsAccumulator,
+    pub error: Option<RunError>,
+    pub started: Instant,
+    pub cancel: Arc<AtomicBool>,
+    /// Dropping this cancels the consumer loop → closes the channel → the
+    /// worker exits (authoritative cancel path).
+    pub task: Option<Task<()>>,
+}
+
+/// Memory caps (AGENTS.md): raw event ring ≤ 5000-equivalent, assembled text
+/// ≤ 2 MiB, timeline ≤ 10000.
+const TEXT_CAP: usize = 2 * 1024 * 1024;
+const RAW_CAP: usize = 2 * 1024 * 1024;
+const TIMELINE_CAP: usize = 10_000;
+
+fn push_capped(buffer: &mut String, addition: &str, cap: usize) {
+    if buffer.len() >= cap {
+        return;
+    }
+    for ch in addition.chars() {
+        if buffer.len() + ch.len_utf8() > cap {
+            break;
+        }
+        buffer.push(ch);
+    }
+}
+
+/// Timeline row summary: newlines flattened, ~160 chars.
+fn timeline_text(data: &str, done: bool) -> String {
+    if done {
+        return "[DONE]".into();
+    }
+    let mut text = data.replace('\n', " ");
+    if text.chars().count() > 160 {
+        text = text.chars().take(160).collect();
+        text.push('…');
+    }
+    text
 }
 
 pub struct Workspace {
@@ -59,6 +138,11 @@ pub struct Workspace {
     pub(crate) raw_json_error: Option<String>,
     /// True for ~1.2s after Copy-as-cURL (icon flash feedback).
     pub(crate) copied_curl: bool,
+    /// Current/last run (Send starts one; Stop cancels).
+    pub(crate) run: Option<RunState>,
+    stream_scroll: ScrollHandle,
+    raw_scroll: ScrollHandle,
+    timeline_scroll: UniformListScrollHandle,
     /// sidebar | center split (horizontal).
     main_split: Entity<ResizableState>,
     /// request | response split (vertical).
@@ -180,6 +264,10 @@ impl Workspace {
             raw_json_editor,
             raw_json_error: None,
             copied_curl: false,
+            run: None,
+            stream_scroll: ScrollHandle::new(),
+            raw_scroll: ScrollHandle::new(),
+            timeline_scroll: UniformListScrollHandle::new(),
             main_split,
             center_split,
         };
@@ -375,6 +463,171 @@ impl Workspace {
                 }
             }
             self.library.save();
+        }
+        cx.notify();
+    }
+
+    // ---- run state machine ------------------------------------------------
+
+    pub(crate) fn is_streaming(&self) -> bool {
+        matches!(
+            self.run.as_ref().map(|run| run.status),
+            Some(RunStatus::Streaming)
+        )
+    }
+
+    pub(crate) fn send_request(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_streaming() {
+            return;
+        }
+        let Some(doc) = self.selected_doc().cloned() else {
+            return;
+        };
+        let request = chat_completions_request(
+            &doc.host,
+            &doc.auth,
+            &doc.headers,
+            &doc.model,
+            &doc.messages,
+            &doc.params,
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        spawn_run(
+            request,
+            ChatCompletions,
+            doc.params.stream,
+            cancel.clone(),
+            tx,
+        );
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                if this
+                    .update(cx, |this, cx| this.apply_runner_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.run = Some(RunState {
+            status: RunStatus::Streaming,
+            response_status: None,
+            response_headers: Vec::new(),
+            text: String::new(),
+            text_truncated: false,
+            raw: String::new(),
+            timeline: Vec::new(),
+            metrics: MetricsAccumulator::default(),
+            error: None,
+            started: Instant::now(),
+            cancel,
+            task: Some(task),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn stop_run(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = self.run.as_mut() {
+            run.cancel.store(true, Ordering::Relaxed);
+            run.task = None; // drops the consumer → closes the channel
+            if run.status == RunStatus::Streaming {
+                run.status = RunStatus::Cancelled;
+                run.metrics.finish(run.started.elapsed().as_millis() as u64);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_runner_event(&mut self, event: RunnerEvent, cx: &mut Context<Self>) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        match event {
+            RunnerEvent::Started { status, headers } => {
+                run.response_status = Some(status);
+                run.response_headers = headers;
+                run.raw.push_str(&format!("HTTP {status}\n"));
+                for (key, value) in &run.response_headers {
+                    run.raw.push_str(&format!("{key}: {value}\n"));
+                }
+                run.raw.push('\n');
+            }
+            RunnerEvent::Sse {
+                elapsed_ms,
+                event,
+                items,
+            } => {
+                run.metrics.note_chunk();
+                push_capped(&mut run.raw, &format!("{}\n", event.raw), RAW_CAP);
+                let done = items.iter().any(|item| matches!(item, StreamItem::Done));
+                run.timeline.push(TimelineRow {
+                    elapsed_ms,
+                    done,
+                    text: timeline_text(&event.data, done),
+                });
+                if run.timeline.len() > TIMELINE_CAP {
+                    run.timeline.remove(0);
+                }
+                for item in items {
+                    match item {
+                        StreamItem::Delta(text) => {
+                            run.metrics.note_delta(&text, elapsed_ms);
+                            if !run.text_truncated {
+                                if run.text.len() + text.len() > TEXT_CAP {
+                                    run.text_truncated = true;
+                                    run.text.push_str("\n…(truncated)");
+                                } else {
+                                    run.text.push_str(&text);
+                                }
+                            }
+                        }
+                        StreamItem::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                        } => run.metrics.note_usage(Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                        }),
+                        StreamItem::Done => {}
+                        StreamItem::Failed(message) => {
+                            run.status = RunStatus::Failed;
+                            run.error = Some(RunError::Transport(message));
+                            run.cancel.store(true, Ordering::Relaxed);
+                            run.task = None;
+                            run.metrics.finish(elapsed_ms);
+                        }
+                        StreamItem::Ignored => {}
+                    }
+                }
+                if run.status == RunStatus::Streaming {
+                    self.stream_scroll.scroll_to_bottom();
+                    self.raw_scroll.scroll_to_bottom();
+                    self.timeline_scroll.scroll_to_bottom();
+                }
+            }
+            RunnerEvent::Done { elapsed_ms } => {
+                run.metrics.finish(elapsed_ms);
+                if run.status == RunStatus::Streaming {
+                    run.status = RunStatus::Done;
+                }
+                run.task = None;
+            }
+            RunnerEvent::Failed(RunError::Http { status, body }) => {
+                run.response_status = Some(status);
+                run.raw.push_str(&format!("HTTP {status}\n\n"));
+                push_capped(&mut run.raw, &body, RAW_CAP);
+                run.status = RunStatus::Failed;
+                run.error = Some(RunError::Http { status, body });
+                run.metrics.finish(run.started.elapsed().as_millis() as u64);
+                run.task = None;
+            }
+            RunnerEvent::Failed(error) => {
+                run.status = RunStatus::Failed;
+                run.error = Some(error);
+                run.metrics.finish(run.started.elapsed().as_millis() as u64);
+                run.task = None;
+            }
         }
         cx.notify();
     }
@@ -641,45 +894,57 @@ impl Workspace {
         sidebar
     }
 
-    // ---- response pane ---------------------------------------------------
-
-    fn render_response_pane(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .min_w_0()
-            .child(
-                TabBar::new("response-tabs")
-                    .selected_index(self.response_tab)
-                    .on_click(cx.listener(|this, index: &usize, _, cx| {
-                        this.response_tab = *index;
-                        cx.notify();
-                    }))
-                    .child(Tab::new().label("Stream"))
-                    .child(Tab::new().label("Timeline"))
-                    .child(Tab::new().label("Raw"))
-                    .child(Tab::new().label("Metrics")),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(Icon::new(IconName::Radio).text_color(cx.theme().muted_foreground))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("no run yet"),
-                    ),
-            )
-    }
+    // ---- response pane lives in response_pane.rs --------------------------
 
     // ---- status bar ------------------------------------------------------
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        // Layout explains: dot color + inline values, no labels.
+        let (dot, text) = match self.run.as_ref().map(|run| run.status) {
+            None => (cx.theme().success, "ready".to_string()),
+            Some(RunStatus::Streaming) => {
+                let run = self.run.as_ref().unwrap();
+                let now = run.started.elapsed().as_millis() as u64;
+                (
+                    cx.theme().primary,
+                    format!(
+                        "streaming · {} · {:.1} tok/s",
+                        response_pane::fmt_secs(now),
+                        run.metrics.tokens_per_sec(now)
+                    ),
+                )
+            }
+            Some(RunStatus::Done) => {
+                let run = self.run.as_ref().unwrap();
+                let now = run.started.elapsed().as_millis() as u64;
+                (
+                    cx.theme().success,
+                    format!(
+                        "done · {} · {} · {:.1} tok/s",
+                        run.metrics
+                            .ttft_ms()
+                            .map(response_pane::fmt_ms)
+                            .unwrap_or_else(|| "—".into()),
+                        response_pane::fmt_secs(run.metrics.total_ms(now)),
+                        run.metrics.tokens_per_sec(now)
+                    ),
+                )
+            }
+            Some(RunStatus::Failed) => (
+                cx.theme().danger,
+                format!(
+                    "failed · {}",
+                    self.run
+                        .as_ref()
+                        .unwrap()
+                        .error
+                        .as_ref()
+                        .map(RunError::summary)
+                        .unwrap_or_default()
+                ),
+            ),
+            Some(RunStatus::Cancelled) => (cx.theme().muted_foreground, "cancelled".to_string()),
+        };
         h_flex()
             .items_center()
             .gap_2()
@@ -689,12 +954,12 @@ impl Workspace {
             .border_t_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().status_bar)
-            .child(div().size(px(6.)).rounded_full().bg(cx.theme().success))
+            .child(div().size(px(6.)).rounded_full().bg(dot))
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("ready"),
+                    .child(text),
             )
     }
 }
