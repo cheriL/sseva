@@ -1,8 +1,8 @@
 //! sseva theme: gray/white + teal (light), black + teal (dark).
 //! Maps the palette in AGENTS.md onto gpui-kit `ThemeColor`.
 
-use gpui_kit::component::theme::{Theme, ThemeColor, ThemeMode};
-use gpui_kit::{App, Window, rgb, rgba};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::{Anchor, App, Window, px, rgb, rgba};
 use sseva::core::settings::ThemeChoice;
 
 struct Palette {
@@ -57,7 +57,8 @@ const DARK: Palette = Palette {
     selection: 0x52B5B747, // 28%
 };
 
-fn apply(colors: &mut ThemeColor, p: &Palette) {
+fn apply(theme: &mut Theme, p: &Palette) {
+    let colors = &mut theme.colors;
     colors.accent = rgb(p.accent).into();
     colors.primary = rgb(p.accent).into();
     colors.primary_hover = rgb(p.accent_hover).into();
@@ -81,6 +82,9 @@ fn apply(colors: &mut ThemeColor, p: &Palette) {
     colors.link = rgb(p.accent).into();
     colors.ring = rgb(p.accent).into();
     colors.selection = rgba(p.selection).into();
+    // Toasts: bottom-right, lifted over the 26px status bar (16px gap).
+    theme.notification.placement = Anchor::BottomRight;
+    theme.notification.margins.bottom = px(42.);
 }
 
 /// Startup: follow the system appearance, then lay our palette on top.
@@ -88,7 +92,7 @@ pub fn init(window: Option<&mut Window>, cx: &mut App) {
     Theme::sync_system_appearance(window, cx);
     Theme::update(cx, |t| {
         let p = if t.mode.is_dark() { &DARK } else { &LIGHT };
-        apply(&mut t.colors, p);
+        apply(t, p);
     });
 }
 
@@ -97,7 +101,7 @@ pub fn set(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
     Theme::change(mode, window, cx);
     Theme::update(cx, |t| {
         let p = if t.mode.is_dark() { &DARK } else { &LIGHT };
-        apply(&mut t.colors, p);
+        apply(t, p);
     });
 }
 

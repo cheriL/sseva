@@ -37,8 +37,24 @@ fn serve_once(respond: impl FnOnce(&mut TcpStream) + Send + 'static) -> (u16, Jo
     (port, handle)
 }
 
-/// Read the request head + body so the client is never blocked on write.
-fn drain_request(stream: &mut TcpStream) {
+/// Like `serve_once`, but hands the captured request head to `respond` so
+/// tests can assert on what actually went over the wire.
+fn serve_once_inspecting(
+    respond: impl FnOnce(&mut TcpStream, &str) + Send + 'static,
+) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let head = drain_request(&mut stream);
+        respond(&mut stream, &head);
+    });
+    (port, handle)
+}
+
+/// Read the request head + body so the client is never blocked on write;
+/// returns the request head for header assertions.
+fn drain_request(stream: &mut TcpStream) -> String {
     let mut seen = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -58,7 +74,7 @@ fn drain_request(stream: &mut TcpStream) {
             })
             .unwrap_or(0);
         if seen.len() >= head_end + 4 + content_length {
-            return;
+            return head;
         }
     }
 }
@@ -379,7 +395,16 @@ fn connection_refused_is_transport_error() {
 #[test]
 fn fetch_models_end_to_end() {
     let body = r#"{"data":[{"id":"glm-4.7"},{"id":"glm-4.7-flash"},{"id":"glm-4.7"}]}"#;
-    let (port, server) = serve_once(move |stream| {
+    let (port, server) = serve_once_inspecting(|stream, request_head| {
+        // The fetch carries the configured auth header on the wire.
+        assert!(
+            request_head.starts_with("GET /v1/models"),
+            "got head: {request_head}"
+        );
+        assert!(
+            request_head.contains("x-api-key: sk-x"),
+            "got head: {request_head}"
+        );
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
