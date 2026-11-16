@@ -108,7 +108,7 @@ pub fn chat_completions_request(
 ) -> BuiltRequest {
     BuiltRequest {
         url: chat_completions_url(host),
-        headers: chat_completions_headers(auth, custom),
+        headers: request_headers(auth, custom),
         body: serde_json::to_string(&chat_completions_body(model, messages, params))
             .unwrap_or_default(),
     }
@@ -131,10 +131,7 @@ pub fn chat_completions_url(host: &str) -> String {
 
 /// Final request headers: auth (when set) + content type + enabled custom rows.
 /// A custom row with a built-in key replaces the built-in.
-pub fn chat_completions_headers(
-    auth: &str,
-    custom: &[super::library::HeaderRow],
-) -> Vec<(String, String)> {
+pub fn request_headers(auth: &str, custom: &[super::library::HeaderRow]) -> Vec<(String, String)> {
     let custom_keys = || {
         custom
             .iter()
@@ -225,6 +222,206 @@ pub fn parse_chat_completions_body(
             .collect::<Result<Vec<_>, _>>()?;
     }
     Ok((model, messages, params))
+}
+
+// ---- Responses -----------------------------------------------------------
+
+/// Responses request body from draft data. Messages map onto typed `input`
+/// items (assistant history uses `output_text` parts, the rest `input_text`).
+/// `stop` has no Responses equivalent and is dropped; usage arrives in the
+/// `response.completed` event without a `stream_options` opt-in.
+pub fn responses_body(model: &str, messages: &[DraftMessage], params: &GenParams) -> Value {
+    let mut body = json!({
+        "model": model,
+        "input": messages
+            .iter()
+            .map(|m| {
+                let part_type = if m.role == Role::Assistant {
+                    "output_text"
+                } else {
+                    "input_text"
+                };
+                json!({
+                    "role": m.role.as_str(),
+                    "content": [{ "type": part_type, "text": m.content }],
+                })
+            })
+            .collect::<Vec<_>>(),
+        "stream": params.stream,
+    });
+    if let Some(v) = params.temperature {
+        body["temperature"] = json!(v);
+    }
+    if let Some(v) = params.top_p {
+        body["top_p"] = json!(v);
+    }
+    if let Some(v) = params.max_tokens {
+        body["max_output_tokens"] = json!(v);
+    }
+    body
+}
+
+/// Assemble the full Responses request from a request doc's parts.
+pub fn responses_request(
+    host: &str,
+    auth: &str,
+    custom: &[super::library::HeaderRow],
+    model: &str,
+    messages: &[DraftMessage],
+    params: &GenParams,
+) -> BuiltRequest {
+    BuiltRequest {
+        url: responses_url(host),
+        headers: request_headers(auth, custom),
+        body: serde_json::to_string(&responses_body(model, messages, params)).unwrap_or_default(),
+    }
+}
+
+/// POST URL for Responses from a base host (same shape rules as chat).
+pub fn responses_url(host: &str) -> String {
+    let host = host.trim();
+    if host.ends_with("/responses") {
+        return host.to_string();
+    }
+    let base = host.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}/responses")
+    } else {
+        format!("{base}/v1/responses")
+    }
+}
+
+/// Parse a Responses body back into draft data (Raw JSON → form).
+pub fn parse_responses_body(
+    body: &Value,
+) -> Result<(String, Vec<DraftMessage>, GenParams), String> {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "model: expected string".to_string())?
+        .to_string();
+    let raw_input = body
+        .get("input")
+        .ok_or_else(|| "input: expected array or string".to_string())?;
+    let mut messages = Vec::new();
+    match raw_input {
+        // A bare string is shorthand for one user message.
+        Value::String(text) => messages.push(DraftMessage {
+            role: Role::User,
+            content: text.clone(),
+        }),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                let role = match item.get("role").and_then(Value::as_str) {
+                    Some("system") => Role::System,
+                    Some("user") => Role::User,
+                    Some("assistant") => Role::Assistant,
+                    Some("developer") => Role::System,
+                    _ => {
+                        return Err(format!("input[{i}].role: expected system|user|assistant"));
+                    }
+                };
+                let content = item
+                    .get("content")
+                    .ok_or_else(|| format!("input[{i}].content: expected string or array"))?;
+                let text = match content {
+                    Value::String(text) => text.clone(),
+                    Value::Array(parts) => parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => {
+                        return Err(format!("input[{i}].content: expected string or array"));
+                    }
+                };
+                messages.push(DraftMessage {
+                    role,
+                    content: text,
+                });
+            }
+        }
+        _ => return Err("input: expected array or string".to_string()),
+    }
+    let mut params = GenParams::default();
+    if let Some(v) = body.get("stream") {
+        params.stream = v
+            .as_bool()
+            .ok_or_else(|| "stream: expected bool".to_string())?;
+    }
+    if let Some(v) = body.get("temperature") {
+        params.temperature = Some(
+            v.as_f64()
+                .ok_or_else(|| "temperature: expected number".to_string())?,
+        );
+    }
+    if let Some(v) = body.get("top_p") {
+        params.top_p = Some(
+            v.as_f64()
+                .ok_or_else(|| "top_p: expected number".to_string())?,
+        );
+    }
+    if let Some(v) = body.get("max_output_tokens") {
+        params.max_tokens = Some(
+            v.as_u64()
+                .ok_or_else(|| "max_output_tokens: expected integer".to_string())?,
+        );
+    }
+    Ok((model, messages, params))
+}
+
+// ---- protocol dispatch ----------------------------------------------------
+
+use super::protocol::ProtocolKind;
+
+/// Body for the doc's protocol (Raw JSON preview, cURL export, the runner).
+pub fn build_body(
+    kind: ProtocolKind,
+    model: &str,
+    messages: &[DraftMessage],
+    params: &GenParams,
+) -> Value {
+    match kind {
+        ProtocolKind::ChatCompletions => chat_completions_body(model, messages, params),
+        ProtocolKind::Responses => responses_body(model, messages, params),
+    }
+}
+
+/// Full request for the doc's protocol.
+pub fn build_request(
+    kind: ProtocolKind,
+    host: &str,
+    auth: &str,
+    custom: &[super::library::HeaderRow],
+    model: &str,
+    messages: &[DraftMessage],
+    params: &GenParams,
+) -> BuiltRequest {
+    match kind {
+        ProtocolKind::ChatCompletions => {
+            chat_completions_request(host, auth, custom, model, messages, params)
+        }
+        ProtocolKind::Responses => responses_request(host, auth, custom, model, messages, params),
+    }
+}
+
+/// URL for the doc's protocol.
+pub fn build_url(kind: ProtocolKind, host: &str) -> String {
+    match kind {
+        ProtocolKind::ChatCompletions => chat_completions_url(host),
+        ProtocolKind::Responses => responses_url(host),
+    }
+}
+
+/// Parse a protocol body back into draft data (Raw JSON → form).
+pub fn parse_body(
+    kind: ProtocolKind,
+    body: &Value,
+) -> Result<(String, Vec<DraftMessage>, GenParams), String> {
+    match kind {
+        ProtocolKind::ChatCompletions => parse_chat_completions_body(body),
+        ProtocolKind::Responses => parse_responses_body(body),
+    }
 }
 
 #[cfg(test)]

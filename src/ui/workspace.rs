@@ -26,9 +26,10 @@ use gpui_kit::*;
 use sseva::core::error::RunError;
 use sseva::core::library::{Folder, Library, RequestDoc};
 use sseva::core::metrics::{MetricsAccumulator, Usage};
-use sseva::core::protocol::StreamItem;
 use sseva::core::protocol::chat::ChatCompletions;
-use sseva::core::request::chat_completions_request;
+use sseva::core::protocol::responses::Responses;
+use sseva::core::protocol::{Protocol, ProtocolKind, StreamItem};
+use sseva::core::request::build_request;
 use sseva::core::runner::{RunnerEvent, spawn_run};
 use sseva::core::settings::{Settings, ThemeChoice};
 
@@ -97,12 +98,17 @@ fn push_capped(buffer: &mut String, addition: &str, cap: usize) {
     }
 }
 
-/// Timeline row summary: newlines flattened, ~160 chars.
-fn timeline_text(data: &str, done: bool) -> String {
+/// Timeline row summary, ~160 chars. Typed events (Responses) lead with the
+/// event name; untyped payloads (Chat Completions) show the data line.
+fn timeline_text(event_name: Option<&str>, delta: Option<&str>, data: &str, done: bool) -> String {
     if done {
         return "[DONE]".into();
     }
-    let mut text = data.replace('\n', " ");
+    let mut text = match (event_name, delta) {
+        (Some(name), Some(delta)) => format!("{name} · {delta}"),
+        (Some(name), None) => name.to_string(),
+        (None, _) => data.replace('\n', " "),
+    };
     if text.chars().count() > 160 {
         text = text.chars().take(160).collect();
         text.push('…');
@@ -113,6 +119,8 @@ fn timeline_text(data: &str, done: bool) -> String {
 pub struct Workspace {
     pub(crate) request_tab: usize,
     pub(crate) response_tab: usize,
+    /// Stream view renders markdown (TextView) vs plain text.
+    pub(crate) stream_markdown: bool,
     pub(crate) dark: bool,
     pub(crate) settings: Settings,
     pub(crate) library: Library,
@@ -245,6 +253,7 @@ impl Workspace {
         let mut this = Self {
             request_tab: 0,
             response_tab: 0,
+            stream_markdown: true,
             dark: cx.theme().mode.is_dark(),
             settings,
             library,
@@ -306,6 +315,31 @@ impl Workspace {
             self.library.save();
         }
         cx.notify();
+    }
+
+    /// Switch the selected doc's wire protocol (URL, body shape, decoder).
+    pub(crate) fn set_protocol(
+        &mut self,
+        kind: ProtocolKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let Some((fid, did)) = self.selected.clone()
+            && let Some(doc) = self.library.doc_mut(&fid, &did)
+            && doc.protocol != kind
+        {
+            doc.protocol = kind;
+            self.library.save();
+            changed = true;
+        }
+        if changed {
+            if self.request_tab == 3 {
+                // The raw JSON preview is protocol-shaped; rebuild it.
+                self.regenerate_raw_json(window, cx);
+            }
+            cx.notify();
+        }
     }
 
     pub(crate) fn toggle_auth_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -483,7 +517,8 @@ impl Workspace {
         let Some(doc) = self.selected_doc().cloned() else {
             return;
         };
-        let request = chat_completions_request(
+        let request = build_request(
+            doc.protocol,
             &doc.host,
             &doc.auth,
             &doc.headers,
@@ -491,15 +526,13 @@ impl Workspace {
             &doc.messages,
             &doc.params,
         );
+        let protocol: Box<dyn Protocol> = match doc.protocol {
+            ProtocolKind::ChatCompletions => Box::new(ChatCompletions),
+            ProtocolKind::Responses => Box::new(Responses),
+        };
         let (tx, rx) = async_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
-        spawn_run(
-            request,
-            ChatCompletions,
-            doc.params.stream,
-            cancel.clone(),
-            tx,
-        );
+        spawn_run(request, protocol, doc.params.stream, cancel.clone(), tx);
         let task = cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
                 if this
@@ -561,10 +594,14 @@ impl Workspace {
                 run.metrics.note_chunk();
                 push_capped(&mut run.raw, &format!("{}\n", event.raw), RAW_CAP);
                 let done = items.iter().any(|item| matches!(item, StreamItem::Done));
+                let delta = items.iter().find_map(|item| match item {
+                    StreamItem::Delta(text) => Some(text.as_str()),
+                    _ => None,
+                });
                 run.timeline.push(TimelineRow {
                     elapsed_ms,
                     done,
-                    text: timeline_text(&event.data, done),
+                    text: timeline_text(event.event.as_deref(), delta, &event.data, done),
                 });
                 if run.timeline.len() > TIMELINE_CAP {
                     run.timeline.remove(0);

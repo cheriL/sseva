@@ -4,8 +4,8 @@ use serde_json::json;
 use sseva::core::curl;
 use sseva::core::library::HeaderRow;
 use sseva::core::request::{
-    DraftMessage, GenParams, Role, chat_completions_body, chat_completions_headers,
-    chat_completions_url, parse_chat_completions_body,
+    DraftMessage, GenParams, Role, chat_completions_body, chat_completions_url,
+    parse_chat_completions_body, request_headers,
 };
 
 fn header(key: &str, value: &str, enabled: bool) -> HeaderRow {
@@ -45,14 +45,14 @@ fn url_building() {
 #[test]
 fn header_merge() {
     // No auth → no Authorization header.
-    let headers = chat_completions_headers("", &[]);
+    let headers = request_headers("", &[]);
     assert_eq!(
         headers,
         vec![("Content-Type".into(), "application/json".into())]
     );
 
     // Auth + enabled custom rows appended; disabled and empty-key rows dropped.
-    let headers = chat_completions_headers(
+    let headers = request_headers(
         "sk-key ",
         &[
             header("X-Trace", "1", true),
@@ -69,7 +69,7 @@ fn header_merge() {
     assert_eq!(headers.len(), 3);
 
     // Custom overrides built-ins by key.
-    let headers = chat_completions_headers("sk-key", &[header("content-type", "text/plain", true)]);
+    let headers = request_headers("sk-key", &[header("content-type", "text/plain", true)]);
     assert_eq!(
         headers,
         vec![
@@ -136,7 +136,7 @@ fn curl_export() {
     // Masked variant.
     let masked = curl::build(
         &url,
-        &chat_completions_headers(&curl::mask_secret("sk-1234567890"), &doc_headers),
+        &request_headers(&curl::mask_secret("sk-1234567890"), &doc_headers),
         &body,
     );
     assert!(masked.starts_with("curl -N -X POST https://api.deepseek.com/v1/chat/completions"));
@@ -151,7 +151,7 @@ fn curl_export() {
     );
 
     // Real key, values with quotes survive quoting.
-    let real = curl::build(&url, &chat_completions_headers("sk-1234567890", &[]), &body);
+    let real = curl::build(&url, &request_headers("sk-1234567890", &[]), &body);
     assert!(real.contains("-H 'Authorization: Bearer sk-1234567890'"));
 }
 
@@ -162,7 +162,7 @@ fn curl_command_parses_back_with_shell_words() {
         r#"{"model":"m","messages":[{"role":"user","content":"it's \"quoted\""}],"stream":true}"#;
     let command = curl::build(
         "https://api.openai.com/v1/chat/completions",
-        &chat_completions_headers("sk-abc", &[]),
+        &request_headers("sk-abc", &[]),
         body,
     );
     let words = shell_words::split(&command).unwrap();

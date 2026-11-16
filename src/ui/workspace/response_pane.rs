@@ -5,9 +5,12 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, h_flex,
+    ActiveTheme as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
     scroll::ScrollableElement as _,
     tab::{Tab, TabBar},
+    text::TextView,
     v_flex,
 };
 use gpui_kit::*;
@@ -40,18 +43,51 @@ pub(super) fn fmt_tokens(tokens: u64) -> String {
 
 impl Workspace {
     pub(crate) fn render_response_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let mut pane = v_flex().size_full().min_h_0().min_w_0().child(
-            TabBar::new("response-tabs")
-                .selected_index(self.response_tab)
-                .on_click(cx.listener(|this, index: &usize, _, cx| {
-                    this.response_tab = *index;
-                    cx.notify();
-                }))
-                .child(Tab::new().label("Stream"))
-                .child(Tab::new().label("Timeline"))
-                .child(Tab::new().label("Raw"))
-                .child(Tab::new().label("Metrics")),
-        );
+        let mut tabs = TabBar::new("response-tabs")
+            .selected_index(self.response_tab)
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.response_tab = *index;
+                cx.notify();
+            }))
+            .child(Tab::new().label("Stream"))
+            .child(Tab::new().label("Timeline"))
+            .child(Tab::new().label("Raw"))
+            .child(Tab::new().label("Metrics"));
+        if self.response_tab == 0 {
+            // Stream-tab suffix: md (rendered markdown) / txt (plain) toggle.
+            let markdown = self.stream_markdown;
+            tabs = tabs.suffix(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        if markdown {
+                            Button::new("stream-md").secondary()
+                        } else {
+                            Button::new("stream-md").ghost()
+                        }
+                        .xsmall()
+                        .label("md")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.stream_markdown = true;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        if markdown {
+                            Button::new("stream-txt").ghost()
+                        } else {
+                            Button::new("stream-txt").secondary()
+                        }
+                        .xsmall()
+                        .label("txt")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.stream_markdown = false;
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+        let mut pane = v_flex().size_full().min_h_0().min_w_0().child(tabs);
         if self.run.is_none() {
             return pane.child(no_run(cx)).into_any_element();
         }
@@ -92,6 +128,26 @@ impl Workspace {
             return no_run(cx).into_any_element();
         };
         let scroll = self.stream_scroll.clone();
+        // Padding on the inner child, never on the scroller: gpui counts
+        // padded content in scroll_max, and residuals make
+        // scroll_to_bottom shift short content up (first line clipped).
+        let content = if self.stream_markdown {
+            // Stateless markdown facade: state is cached per element id, and a
+            // text that extends the previous frame appends (stream fade); a
+            // different text replaces at once. Fit-content mode sizes to the
+            // document so the outer scroller does the scrolling.
+            TextView::markdown("stream-md", run.text.clone())
+                .stream_fade(true)
+                .p_4()
+                .w_full()
+                .into_any_element()
+        } else {
+            div()
+                .p_4()
+                .w_full()
+                .child(run.text.clone())
+                .into_any_element()
+        };
         div()
             .id("stream-scroll")
             .track_scroll(&scroll)
@@ -99,10 +155,7 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .vertical_scrollbar(&scroll)
-            // Padding on the inner child, never on the scroller: gpui counts
-            // padded content in scroll_max, and residuals make
-            // scroll_to_bottom shift short content up (first line clipped).
-            .child(div().p_4().w_full().child(run.text.clone()))
+            .child(content)
             .into_any_element()
     }
 

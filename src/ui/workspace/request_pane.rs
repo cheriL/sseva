@@ -21,9 +21,9 @@ use gpui_kit::*;
 use sseva::core::curl;
 use sseva::core::library::{HeaderRow, RequestDoc};
 use sseva::core::presets;
+use sseva::core::protocol::ProtocolKind;
 use sseva::core::request::{
-    DraftMessage, Role, chat_completions_body, chat_completions_headers, chat_completions_url,
-    parse_chat_completions_body,
+    DraftMessage, Role, build_body, build_url, parse_body, request_headers,
 };
 
 use super::Workspace;
@@ -152,7 +152,8 @@ impl Workspace {
     /// Regenerate the raw editor text from the doc (selection change, tab entry).
     pub(crate) fn regenerate_raw_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let json = match self.selected_doc() {
-            Some(doc) => serde_json::to_string_pretty(&chat_completions_body(
+            Some(doc) => serde_json::to_string_pretty(&build_body(
+                doc.protocol,
                 &doc.model,
                 &doc.messages,
                 &doc.params,
@@ -257,9 +258,14 @@ impl Workspace {
     /// text only surfaces the inline error and leaves the doc untouched.
     pub(crate) fn handle_raw_change(&mut self, cx: &mut Context<Self>) {
         let text = self.raw_json_editor.read(cx).value().to_string();
+        // The body schema — and so the parse — follows the doc's protocol.
+        let kind = self.selected_doc().map(|doc| doc.protocol);
         let parsed = serde_json::from_str::<serde_json::Value>(&text)
             .map_err(|error| error.to_string())
-            .and_then(|value| parse_chat_completions_body(&value));
+            .and_then(|value| {
+                kind.ok_or("no request selected".to_string())
+                    .and_then(|kind| parse_body(kind, &value))
+            });
         match parsed {
             Ok((model, messages, params)) => {
                 self.raw_json_error = None;
@@ -444,15 +450,16 @@ impl Workspace {
         } else {
             doc.auth.trim().to_string()
         };
-        let body = serde_json::to_string(&chat_completions_body(
+        let body = serde_json::to_string(&build_body(
+            doc.protocol,
             &doc.model,
             &doc.messages,
             &doc.params,
         ))
         .unwrap_or_default();
         let command = curl::build(
-            &chat_completions_url(&doc.host),
-            &chat_completions_headers(&auth, &doc.headers),
+            &build_url(doc.protocol, &doc.host),
+            &request_headers(&auth, &doc.headers),
             &body,
         );
         cx.write_to_clipboard(ClipboardItem::new_string(command));
@@ -487,10 +494,15 @@ impl Workspace {
             .child(Icon::new(icon).text_color(cx.theme().muted_foreground))
     }
 
-    /// Host combobox: free input + chevron menu of built-in vendor presets.
+    /// Connection row: protocol selector + host combobox (free input + chevron
+    /// menu of built-in vendor presets).
     fn render_connection_row(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
         let border = cx.theme().border;
+        let protocol = self
+            .selected_doc()
+            .map(|doc| doc.protocol)
+            .unwrap_or_default();
         h_flex()
             .items_center()
             .gap_2()
@@ -498,6 +510,42 @@ impl Workspace {
             .py_2()
             .border_b_1()
             .border_color(cx.theme().border)
+            .child(
+                Button::new("protocol-select")
+                    .outline()
+                    .label(protocol.label())
+                    .icon(IconName::ChevronDown)
+                    .dropdown_menu({
+                        // Own clone; the host-presets menu below keeps `weak`.
+                        let weak = weak.clone();
+                        move |menu, _, _| {
+                            let weak_chat = weak.clone();
+                            let weak_responses = weak.clone();
+                            menu.item(PopupMenuItem::new("Chat Completions").on_click(
+                                move |_, window, cx| {
+                                    if let Some(this) = weak_chat.upgrade() {
+                                        this.update(cx, |this, cx| {
+                                            this.set_protocol(
+                                                ProtocolKind::ChatCompletions,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("Responses").on_click(move |_, window, cx| {
+                                    if let Some(this) = weak_responses.upgrade() {
+                                        this.update(cx, |this, cx| {
+                                            this.set_protocol(ProtocolKind::Responses, window, cx);
+                                        });
+                                    }
+                                }),
+                            )
+                        }
+                    }),
+            )
             .child(
                 h_flex()
                     .items_center()

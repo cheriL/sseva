@@ -3,6 +3,9 @@
 //! protocol-specific free functions; a protocol contributes the event decoder.
 
 pub mod chat;
+pub mod responses;
+
+use serde::{Deserialize, Serialize};
 
 use crate::core::sse::SseEvent;
 
@@ -26,7 +29,27 @@ pub enum StreamItem {
 }
 
 /// Decodes one SSE event into normalized items. Implemented by each protocol
-/// (M2: Chat Completions; M3: Responses).
+/// (Chat Completions, Responses).
 pub trait Protocol: Send + Sync {
     fn decode(&self, event: &SseEvent) -> Vec<StreamItem>;
+}
+
+/// Which OpenAI wire protocol a request doc speaks. Selects the request
+/// builder and the event decoder; hosts are protocol-agnostic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolKind {
+    #[default]
+    ChatCompletions,
+    Responses,
+}
+
+impl ProtocolKind {
+    /// Short label for the connection-row control.
+    pub fn label(self) -> &'static str {
+        match self {
+            ProtocolKind::ChatCompletions => "chat",
+            ProtocolKind::Responses => "responses",
+        }
+    }
 }

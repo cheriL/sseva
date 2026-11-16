@@ -1,7 +1,7 @@
 # sseva Roadmap
 
-> **Status**: M2 complete — awaiting user review (streaming pipeline, response views, Stop)
-> **Next**: after M2 review → M3 Responses API + Markdown (`protocol/responses.rs`, TextView rendering)
+> **Status**: M3 complete — awaiting user review (Responses API + Markdown rendering)
+> **Next**: after M3 review → M4 History + polish (history.jsonl, re-run, Plot, README)
 >
 > Working rules: check items off as they land (hard DoD); scope changes get recorded in the Change log with a date. See AGENTS.md for design constraints and architecture.
 
@@ -41,9 +41,9 @@
 - [x] `tests/{sse,metrics,runner}_test.rs` green (byte-split feeds, CRLF, `[DONE]`, in-process TcpListener mock incl. cancel ×2 + refused)
 
 ### M3 — Responses API + Markdown
-- [ ] `protocol/responses.rs` (typed event decode → StreamItem)
-- [ ] Markdown rendering of the reply (`TextView` stream_fade)
-- [ ] Decode unit tests + user smoke test on a real endpoint
+- [x] `protocol/responses.rs` (typed event decode → StreamItem) (2026-11-16; `ProtocolKind` on RequestDoc picks builder + decoder — protocol dropdown in the connection row; `stop` has no Responses equivalent and is dropped, `max_tokens` → `max_output_tokens`)
+- [x] Markdown rendering of the reply (`TextView` stream_fade) (2026-11-16; md/txt toggle on the Stream tab; timeline rows for typed events read `response.output_text.delta · …`)
+- [x] Decode unit tests + user smoke test on a real endpoint (2026-11-16; `tests/responses_test.rs` decode/build/round-trip + runner e2e with typed events; mock_sse.py `--api responses`; real-endpoint smoke lands with user review)
 
 ### M4 — History + polish
 - [ ] history.jsonl persistence (≤200) + list + detail (read-only response views)
@@ -69,6 +69,7 @@
 - Collection sharing / import-export
 
 ## Change log
+- 2026-11-16: M3 complete. Core: `protocol/responses.rs` (typed `event:`/`type` dispatch → StreamItem; `response.output_text.delta`, `response.completed`/`incomplete` usage `input_tokens`/`output_tokens` → prompt/completion, `response.failed` + bare `error`, non-stream body assembles `output[].content[].output_text`), `ProtocolKind` (serde `chat_completions`|`responses`, default chat — library.json backward compatible) on `RequestDoc`, request.rs gains `responses_{body,url,request}`, `parse_responses_body` and protocol dispatchers `build_body`/`build_request`/`build_url`/`parse_body`; `chat_completions_headers` renamed `request_headers` (protocol-neutral); runner takes `Box<dyn Protocol>`. UI: protocol dropdown in the connection row (regenerates Raw JSON on switch), Stream tab md/txt toggle rendering `TextView::markdown(...).stream_fade(true)` (fit-content inside the external scroller; padding on the TextView, autoscroll guards unchanged), timeline summaries for typed events (`response.output_text.delta · text`). `scripts/mock_sse.py --api {chat,responses}`; reply now carries markdown (bold/list/code fence/link) for eyeballing.
 - 2026-11-16: M2 complete. Core: `sse.rs` (incremental parser: CRLF/LF, multi-line data, comments, EOF flush), `protocol/{mod,chat}.rs` (`Protocol::decode` trait + Chat Completions decoder incl. non-streaming `message.content` and mid-stream `error.message`), `metrics.rs` (ms-in accumulator, chars/4 `est.`), `error.rs`, `runner.rs` (ureq 3 on a std thread, `http_status_as_error(false)`, `timeout_per_read(60s)`, triple cancel). `stream_options.include_usage` is sent when streaming. UI: third impl block `ui/workspace/response_pane.rs` (Stream/Timeline/Raw/Metrics + failure banner), RunState lives on Workspace, Send↔Stop swap, live status bar (dot + `streaming · 3.2s · 12.4 tok/s` style). Caps: text/raw ≤ 2 MiB, timeline ≤ 10000. Deps: ureq 3, async-channel 2. `scripts/mock_sse.py` for manual runs.
 - 2026-11-16: M1 complete. Messages/Params/Headers editors + Raw JSON + Copy-as-cURL landed. UI split: `ui/workspace.rs` (root, sidebar, library state) + `ui/workspace/request_pane.rs` (request pane impl block on the same Workspace entity). Editor entities are index-aligned with the doc and rebuilt on selection change / structural edits / tab entry; raw JSON is source of truth while its tab is open (live parse → doc; invalid text shows an inline error and never touches the doc). New core: `chat_completions_url/headers`, `parse_chat_completions_body`, `core/curl.rs` (POSIX quoting, `mask_secret`). gpui-kit now uses the `syntect` feature (JSON highlighting in the raw editor); shell-words added as a dev-dependency to prove the exported cURL re-parses.
 - 2026-11-16: Auth editor landed: key input masked by default (`InputState::masked`), eye/eye-off toggle inside a host-style composite field, reveal state is per-session only.

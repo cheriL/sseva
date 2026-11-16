@@ -46,9 +46,9 @@ const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// Spawn the worker thread for one run. Returns the thread handle (the thread
 /// always ends on its own; the handle is for tests).
-pub fn spawn_run<P: Protocol + 'static>(
+pub fn spawn_run(
     request: BuiltRequest,
-    protocol: P,
+    protocol: Box<dyn Protocol>,
     stream: bool,
     cancel: Arc<AtomicBool>,
     tx: Sender<RunnerEvent>,
@@ -56,13 +56,13 @@ pub fn spawn_run<P: Protocol + 'static>(
     std::thread::spawn(move || {
         let start = Instant::now();
         let elapsed = || start.elapsed().as_millis() as u64;
-        run(&request, &protocol, stream, &cancel, &tx, elapsed);
+        run(&request, protocol.as_ref(), stream, &cancel, &tx, elapsed);
     })
 }
 
-fn run<P: Protocol>(
+fn run(
     request: &BuiltRequest,
-    protocol: &P,
+    protocol: &dyn Protocol,
     stream: bool,
     cancel: &AtomicBool,
     tx: &Sender<RunnerEvent>,
@@ -165,9 +165,9 @@ fn run<P: Protocol>(
 }
 
 /// Send one decoded event. `false` = receiver gone (cancelled): stop.
-fn send_event<P: Protocol>(
+fn send_event(
     tx: &Sender<RunnerEvent>,
-    protocol: &P,
+    protocol: &dyn Protocol,
     event: &SseEvent,
     elapsed_ms: u64,
 ) -> bool {

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     paths,
+    protocol::ProtocolKind,
     request::{DraftMessage, GenParams},
 };
 
@@ -30,6 +31,9 @@ fn default_enabled() -> bool {
 pub struct RequestDoc {
     pub id: String,
     pub name: String,
+    /// Wire protocol (request shape + event decoder); hosts serve both.
+    #[serde(default)]
+    pub protocol: ProtocolKind,
     #[serde(default)]
     pub host: String,
     #[serde(default)]
@@ -50,6 +54,7 @@ impl RequestDoc {
         Self {
             id: new_id(),
             name: name.into(),
+            protocol: ProtocolKind::default(),
             host: String::new(),
             model: String::new(),
             auth: String::new(),
@@ -160,6 +165,7 @@ mod tests {
         folder.requests.push(RequestDoc {
             id: "d1".into(),
             name: "glm chat".into(),
+            protocol: ProtocolKind::ChatCompletions,
             host: "https://api.open.bigmodel.cn".into(),
             model: "glm-4.7".into(),
             auth: "sk-x".into(),
@@ -196,7 +202,14 @@ mod tests {
         assert_eq!(lib.folders[0].requests.len(), 0);
 
         let doc: RequestDoc = serde_json::from_str(r#"{"id":"d","name":"n"}"#).unwrap();
+        assert_eq!(doc.protocol, ProtocolKind::ChatCompletions);
         assert_eq!(doc.host, "");
+
+        let responses_doc: RequestDoc =
+            serde_json::from_str(r#"{"id":"d","name":"n","protocol":"responses"}"#).unwrap();
+        assert_eq!(responses_doc.protocol, ProtocolKind::Responses);
+        let json = serde_json::to_string(&responses_doc).unwrap();
+        assert!(json.contains(r#""protocol":"responses""#));
         assert_eq!(doc.auth, "");
         assert_eq!(doc.params, GenParams::default());
         assert!(doc.messages.is_empty());

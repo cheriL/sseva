@@ -13,6 +13,7 @@ use async_channel::{Receiver, unbounded};
 use sseva::core::error::RunError;
 use sseva::core::protocol::StreamItem;
 use sseva::core::protocol::chat::ChatCompletions;
+use sseva::core::protocol::responses::Responses;
 use sseva::core::request::BuiltRequest;
 use sseva::core::runner::{RunnerEvent, spawn_run};
 
@@ -148,7 +149,7 @@ fn happy_stream_end_to_end() {
     let (tx, rx) = unbounded();
     let handle = spawn_run(
         request_for(port),
-        ChatCompletions,
+        Box::new(ChatCompletions),
         true,
         Arc::new(AtomicBool::new(false)),
         tx,
@@ -200,6 +201,81 @@ fn happy_stream_end_to_end() {
 }
 
 #[test]
+fn responses_stream_end_to_end() {
+    let (port, server) = serve_once(|stream| {
+        sse_head(stream);
+        write_chunk(
+            stream,
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_mock\"}}\n\n",
+        );
+        write_chunk(
+            stream,
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\"}}\n\n",
+        );
+        write_chunk(
+            stream,
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_0\",\"output_index\":0,\"content_index\":0,\"delta\":\"Salut \"}\n\n",
+        );
+        write_chunk(
+            stream,
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_0\",\"output_index\":0,\"content_index\":0,\"delta\":\"monde\"}\n\n",
+        );
+        write_chunk(
+            stream,
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_mock\",\"usage\":{\"input_tokens\":28,\"output_tokens\":57,\"total_tokens\":85}}}\n\n",
+        );
+        write_chunk(stream, "data: [DONE]\n\n");
+        end_chunks(stream);
+    });
+
+    let (tx, rx) = unbounded();
+    let handle = spawn_run(
+        BuiltRequest {
+            url: format!("http://127.0.0.1:{port}/v1/responses"),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"model":"m","input":[],"stream":true}"#.into(),
+        },
+        Box::new(Responses),
+        true,
+        Arc::new(AtomicBool::new(false)),
+        tx,
+    );
+    let events = recv_until_done(&rx);
+    handle.join().unwrap();
+    server.join().unwrap();
+
+    let deltas: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunnerEvent::Sse { items, .. } => items.iter().find_map(|i| match i {
+                StreamItem::Delta(t) => Some(t.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, ["Salut ", "monde"]);
+    // Structural events decode to Ignored but still reach Timeline/Raw.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RunnerEvent::Sse { event, items, .. }
+            if event.event.as_deref() == Some("response.created")
+                && items == &[StreamItem::Ignored]
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RunnerEvent::Sse { items, .. } if items.contains(&StreamItem::Usage {
+            prompt_tokens: Some(28),
+            completion_tokens: Some(57),
+        })
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RunnerEvent::Sse { items, .. } if items.contains(&StreamItem::Done)
+    )));
+}
+
+#[test]
 fn http_error_body_surfaces() {
     let body = r#"{"error":{"message":"Invalid API key","type":"invalid_request_error"}}"#;
     let (port, server) = serve_once(move |stream| {
@@ -214,7 +290,7 @@ fn http_error_body_surfaces() {
     let (tx, rx) = unbounded();
     let handle = spawn_run(
         request_for(port),
-        ChatCompletions,
+        Box::new(ChatCompletions),
         true,
         Arc::new(AtomicBool::new(false)),
         tx,
@@ -247,7 +323,13 @@ fn cancel_flag_stops_worker_between_reads() {
 
     let (tx, rx) = unbounded();
     let cancel = Arc::new(AtomicBool::new(false));
-    let handle = spawn_run(request_for(port), ChatCompletions, true, cancel.clone(), tx);
+    let handle = spawn_run(
+        request_for(port),
+        Box::new(ChatCompletions),
+        true,
+        cancel.clone(),
+        tx,
+    );
     assert!(matches!(recv(&rx), RunnerEvent::Started { .. }));
     assert!(matches!(recv(&rx), RunnerEvent::Sse { .. }));
     cancel.store(true, Ordering::Relaxed);
@@ -261,7 +343,13 @@ fn dropping_receiver_cancels_worker() {
 
     let (tx, rx) = unbounded();
     let cancel = Arc::new(AtomicBool::new(false));
-    let handle = spawn_run(request_for(port), ChatCompletions, true, cancel, tx);
+    let handle = spawn_run(
+        request_for(port),
+        Box::new(ChatCompletions),
+        true,
+        cancel,
+        tx,
+    );
     assert!(matches!(recv(&rx), RunnerEvent::Started { .. }));
     drop(rx); // simulates the UI dropping the consumer Task
     handle.join().unwrap(); // send fails on the next chunk
@@ -278,7 +366,7 @@ fn connection_refused_is_transport_error() {
     let (tx, rx) = unbounded();
     let handle = spawn_run(
         request_for(port),
-        ChatCompletions,
+        Box::new(ChatCompletions),
         true,
         Arc::new(AtomicBool::new(false)),
         tx,
