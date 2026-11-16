@@ -13,7 +13,7 @@ fn main() {
 
         let settings = Settings::load();
 
-        let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..TitleBar::window_options()
