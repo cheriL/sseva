@@ -3,13 +3,19 @@ mod ui;
 use gpui_kit::assets;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AppContext, Bounds, WindowBounds, WindowOptions, application, init, open_window, px, size,
+    AppContext, Bounds, KeyBinding, WindowBounds, WindowOptions, application, init, open_window,
+    px, size,
 };
 use sseva::core::settings::Settings;
 
 fn main() {
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
+
+        cx.bind_keys([
+            KeyBinding::new("cmd-r", ui::SendRequest, None),
+            KeyBinding::new("ctrl-r", ui::SendRequest, None),
+        ]);
 
         let settings = Settings::load();
 

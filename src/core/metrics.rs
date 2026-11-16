@@ -1,8 +1,11 @@
 //! Metric accumulation: caller-relative ms timestamps in → numbers out.
 //! No clocks inside, so tests are deterministic.
 
+use serde::{Deserialize, Serialize};
+
 /// Provider-reported token usage.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Usage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
@@ -13,8 +16,13 @@ pub fn est_tokens(chars: usize) -> u64 {
     (chars as u64).div_ceil(4)
 }
 
-/// Streaming run metrics, fed by the UI consumer as events arrive.
-#[derive(Clone, Debug, Default)]
+/// Chunk marks kept for the Metrics chart; plenty for a legible bar row.
+const MARK_CAP: usize = 1000;
+
+/// Streaming run metrics, fed by the UI consumer as events arrive. Persisted
+/// with each history entry, so new fields need serde defaults.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MetricsAccumulator {
     /// Time of the first text delta (connect + TTFT included).
     pub first_delta_ms: Option<u64>,
@@ -23,11 +31,30 @@ pub struct MetricsAccumulator {
     pub chunk_count: u64,
     pub chars: usize,
     pub usage: Option<Usage>,
+    /// Elapsed ms at each received data event (first `MARK_CAP` kept).
+    pub chunk_marks: Vec<u64>,
 }
 
 impl MetricsAccumulator {
-    pub fn note_chunk(&mut self) {
+    pub fn note_chunk(&mut self, now_ms: u64) {
         self.chunk_count += 1;
+        if self.chunk_marks.len() < MARK_CAP {
+            self.chunk_marks.push(now_ms);
+        }
+    }
+
+    /// Inter-chunk intervals for the Metrics chart: the first mark as-is
+    /// (the wait for the first chunk), then each gap to the previous chunk.
+    pub fn chunk_gaps(&self) -> Vec<u64> {
+        let mut prev = 0;
+        self.chunk_marks
+            .iter()
+            .map(|&ms| {
+                let gap = ms - prev;
+                prev = ms;
+                gap
+            })
+            .collect()
     }
 
     pub fn note_delta(&mut self, text: &str, now_ms: u64) {

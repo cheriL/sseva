@@ -131,6 +131,14 @@ impl Library {
             .find(|d| d.id == doc_id)
     }
 
+    /// Doc by id across all folders (history re-run resolves the API key
+    /// through this — the doc may have moved between folders since).
+    pub fn find_doc(&self, doc_id: &str) -> Option<&RequestDoc> {
+        self.folders
+            .iter()
+            .find_map(|f| f.requests.iter().find(|d| d.id == doc_id))
+    }
+
     pub fn doc_mut(&mut self, folder_id: &str, doc_id: &str) -> Option<&mut RequestDoc> {
         self.folder_mut(folder_id)?
             .requests

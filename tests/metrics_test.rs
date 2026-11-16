@@ -31,10 +31,12 @@ fn estimate_until_usage_arrives() {
 #[test]
 fn total_and_tokens_per_sec() {
     let mut metrics = MetricsAccumulator::default();
-    metrics.note_chunk();
+    metrics.note_chunk(80);
     metrics.note_delta("12345678", 100);
-    metrics.note_chunk();
+    metrics.note_chunk(150);
     assert_eq!(metrics.chunk_count, 2);
+    // Chunk marks feed the interval chart: first mark as-is, then gaps.
+    assert_eq!(metrics.chunk_gaps(), vec![80, 70]);
     // While running: total = wall clock.
     assert_eq!(metrics.total_ms(500), 500);
     // Finish pins it.

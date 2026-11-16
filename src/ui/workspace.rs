@@ -24,7 +24,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use sseva::core::error::RunError;
-use sseva::core::library::{Folder, Library, RequestDoc};
+use sseva::core::history::{HistoryEntry, HistoryStatus, HistoryStore, TimelineRow};
+use sseva::core::library::{Folder, Library, RequestDoc, new_id};
 use sseva::core::metrics::{MetricsAccumulator, Usage};
 use sseva::core::protocol::chat::ChatCompletions;
 use sseva::core::protocol::responses::Responses;
@@ -32,6 +33,9 @@ use sseva::core::protocol::{Protocol, ProtocolKind, StreamItem};
 use sseva::core::request::build_request;
 use sseva::core::runner::{RunnerEvent, spawn_run};
 use sseva::core::settings::{Settings, ThemeChoice};
+
+// ⌘R / ctrl-R: send the selected request again.
+gpui_kit::actions!(sseva, [SendRequest]);
 
 /// Inline rename target in the sidebar (folder row or a doc inside it).
 pub(crate) struct RenameState {
@@ -49,16 +53,6 @@ pub(crate) enum RunStatus {
     Cancelled,
 }
 
-/// One Timeline-view row (per SSE data event).
-#[derive(Clone)]
-pub(crate) struct TimelineRow {
-    pub elapsed_ms: u64,
-    /// `[DONE]` marker row.
-    pub done: bool,
-    /// Event summary (first line of data, truncated).
-    pub text: String,
-}
-
 /// Live run state, fed by the runner consumer loop. Caps per AGENTS.md:
 /// assembled text + raw ≤ 2 MiB, timeline ≤ 10000 rows.
 pub(crate) struct RunState {
@@ -74,6 +68,13 @@ pub(crate) struct RunState {
     pub metrics: MetricsAccumulator,
     pub error: Option<RunError>,
     pub started: Instant,
+    /// Wall-clock start (unix ms) — the history entry timestamp.
+    pub started_wall_ms: u64,
+    /// Request snapshot as sent (history re-run restores the exact fields;
+    /// the key never leaves memory until the request goes out).
+    pub doc: RequestDoc,
+    /// Guard so exactly one history entry is recorded per run.
+    pub recorded: bool,
     pub cancel: Arc<AtomicBool>,
     /// Dropping this cancels the consumer loop → closes the channel → the
     /// worker exits (authoritative cancel path).
@@ -152,6 +153,11 @@ pub struct Workspace {
     pub(crate) copied_curl: bool,
     /// Current/last run (Send starts one; Stop cancels).
     pub(crate) run: Option<RunState>,
+    /// Run history (history.jsonl, newest first).
+    pub(crate) history: HistoryStore,
+    /// History entry shown read-only in the response pane (cleared by any
+    /// new run or doc selection).
+    pub(crate) selected_history: Option<String>,
     stream_scroll: ScrollHandle,
     raw_scroll: ScrollHandle,
     timeline_scroll: UniformListScrollHandle,
@@ -278,6 +284,8 @@ impl Workspace {
             raw_json_error: None,
             copied_curl: false,
             run: None,
+            history: HistoryStore::load(),
+            selected_history: None,
             stream_scroll: ScrollHandle::new(),
             raw_scroll: ScrollHandle::new(),
             timeline_scroll: UniformListScrollHandle::new(),
@@ -362,6 +370,7 @@ impl Workspace {
     ) {
         if self.library.doc(folder_id, doc_id).is_some() {
             self.selected = Some((folder_id.into(), doc_id.into()));
+            self.selected_history = None; // the response pane follows live state again
             self.sync_all_editors(window, cx);
             cx.notify();
         }
@@ -521,6 +530,40 @@ impl Workspace {
         let Some(doc) = self.selected_doc().cloned() else {
             return;
         };
+        self.start_run(doc, cx);
+    }
+
+    /// Re-run a history entry: the stored snapshot as sent, with the API key
+    /// resolved live from the library (history never stores it).
+    pub(crate) fn rerun_history(&mut self, entry_id: &str, cx: &mut Context<Self>) {
+        if self.is_streaming() {
+            return;
+        }
+        let Some(entry) = self.history.get(entry_id).cloned() else {
+            return;
+        };
+        let auth = self
+            .library
+            .find_doc(&entry.doc_id)
+            .map(|doc| doc.auth.clone())
+            .unwrap_or_default();
+        let doc = RequestDoc {
+            id: entry.doc_id,
+            name: entry.doc_name,
+            protocol: entry.protocol,
+            host: entry.host,
+            model: entry.model,
+            auth,
+            params: entry.params,
+            messages: entry.messages,
+            headers: entry.headers,
+        };
+        self.start_run(doc, cx);
+    }
+
+    /// One send path for Send / ⌘R / history re-run. `doc` is the exact
+    /// snapshot to run (kept on the RunState for the history entry).
+    fn start_run(&mut self, doc: RequestDoc, cx: &mut Context<Self>) {
         let request = build_request(
             doc.protocol,
             &doc.host,
@@ -547,6 +590,7 @@ impl Workspace {
                 }
             }
         });
+        self.selected_history = None; // the response pane follows the live run
         self.run = Some(RunState {
             status: RunStatus::Streaming,
             response_status: None,
@@ -558,6 +602,9 @@ impl Workspace {
             metrics: MetricsAccumulator::default(),
             error: None,
             started: Instant::now(),
+            started_wall_ms: sseva::core::history::now_ms(),
+            doc,
+            recorded: false,
             cancel,
             task: Some(task),
         });
@@ -573,6 +620,51 @@ impl Workspace {
                 run.metrics.finish(run.started.elapsed().as_millis() as u64);
             }
         }
+        self.record_history(cx);
+        cx.notify();
+    }
+
+    /// Snapshot a finished run into history.jsonl (once per run; payload caps
+    /// applied by the store).
+    fn record_history(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        if run.recorded
+            || !matches!(
+                run.status,
+                RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled
+            )
+        {
+            return;
+        }
+        run.recorded = true;
+        let status = match run.status {
+            RunStatus::Done => HistoryStatus::Ok,
+            RunStatus::Failed => HistoryStatus::Failed,
+            RunStatus::Cancelled => HistoryStatus::Cancelled,
+            RunStatus::Streaming => return,
+        };
+        self.history.push(HistoryEntry {
+            id: new_id(),
+            ts_ms: run.started_wall_ms,
+            doc_id: run.doc.id.clone(),
+            doc_name: run.doc.name.clone(),
+            protocol: run.doc.protocol,
+            host: run.doc.host.clone(),
+            model: run.doc.model.clone(),
+            params: run.doc.params.clone(),
+            messages: run.doc.messages.clone(),
+            headers: run.doc.headers.clone(),
+            status,
+            response_status: run.response_status,
+            error: run.error.as_ref().map(RunError::summary),
+            text: run.text.clone(),
+            text_truncated: run.text_truncated,
+            raw: run.raw.clone(),
+            timeline: run.timeline.clone(),
+            metrics: run.metrics.clone(),
+        });
         cx.notify();
     }
 
@@ -595,7 +687,7 @@ impl Workspace {
                 event,
                 items,
             } => {
-                run.metrics.note_chunk();
+                run.metrics.note_chunk(elapsed_ms);
                 push_capped(&mut run.raw, &format!("{}\n", event.raw), RAW_CAP);
                 let done = items.iter().any(|item| matches!(item, StreamItem::Done));
                 let delta = items.iter().find_map(|item| match item {
@@ -679,6 +771,7 @@ impl Workspace {
                 run.task = None;
             }
         }
+        self.record_history(cx);
         cx.notify();
     }
 
@@ -899,6 +992,59 @@ impl Workspace {
             })
     }
 
+    fn sidebar_history_row(
+        &mut self,
+        entry: &HistoryEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = entry.id.clone();
+        let active = self.selected_history.as_deref() == Some(id.as_str());
+        let dot = match entry.status {
+            HistoryStatus::Ok => cx.theme().success,
+            HistoryStatus::Failed => cx.theme().danger,
+            HistoryStatus::Cancelled => cx.theme().muted_foreground,
+        };
+
+        h_flex()
+            .id(SharedString::from(format!("history-row-{}", id)))
+            .items_center()
+            .gap_2()
+            .mx_2()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .cursor_pointer()
+            .text_color(if active {
+                cx.theme().foreground
+            } else {
+                cx.theme().muted_foreground
+            })
+            .when(active, |row| row.bg(cx.theme().selection))
+            .when(!active, |row| {
+                row.hover(|style| style.bg(cx.theme().secondary))
+            })
+            .child(div().size(px(6.)).rounded_full().bg(dot).flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(entry.doc_name.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .flex_shrink_0()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(sseva::core::history::format_ts(entry.ts_ms)),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected_history = Some(id.clone());
+                cx.notify();
+            }))
+    }
+
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut sidebar = v_flex()
             .h_full()
@@ -940,6 +1086,29 @@ impl Workspace {
                     sidebar = sidebar.child(self.sidebar_doc_row(&folder.id, doc, cx));
                 }
             }
+        }
+
+        // History section below the library (runs, newest first).
+        let entries = self.history.entries.clone();
+        sidebar = sidebar
+            .child(
+                div()
+                    .mx_3()
+                    .mt_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("History"),
+            );
+        for entry in &entries {
+            sidebar = sidebar.child(self.sidebar_history_row(entry, cx));
         }
         sidebar
     }
@@ -995,7 +1164,7 @@ impl Workspace {
             ),
             Some(RunStatus::Cancelled) => (cx.theme().muted_foreground, "cancelled".to_string()),
         };
-        h_flex()
+        let mut bar = h_flex()
             .items_center()
             .gap_2()
             .px_3()
@@ -1010,7 +1179,18 @@ impl Workspace {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(text),
-            )
+            );
+        if !self.is_streaming() && self.selected.is_some() {
+            // Re-send shortcut hint, right-aligned; hidden while streaming
+            // (⌘R is a no-op then) and with nothing selected.
+            bar = bar.child(div().flex_1()).child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("⌘R"),
+            );
+        }
+        bar
     }
 }
 
@@ -1025,6 +1205,9 @@ impl Render for Workspace {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_action(cx.listener(|this, _: &SendRequest, window, cx| {
+                this.send_request(window, cx);
+            }))
             .child(self.render_title_bar(cx))
             .child(
                 div().flex_1().min_h_0().child(

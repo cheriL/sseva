@@ -1,1 +1,72 @@
 # sseva
+
+A desktop client for debugging LLM API calls — Postman's mental model,
+verticalized for LLM streaming. Instead of a wall of SSE text, sseva shows you
+what actually matters while a model streams: first-token latency, a per-chunk
+timeline, tokens/s, and usage.
+
+## Features
+
+- **Two wire protocols**: OpenAI Chat Completions and OpenAI Responses, per
+  request. Any OpenAI-compatible host works (OpenAI, DeepSeek, GLM, Kimi,
+  Ollama, local mocks) — hosts are protocol-agnostic.
+- **Request builder**: messages (system/user/assistant), params, custom
+  headers — or edit the raw JSON directly and parse it back into the form.
+- **Four response views**:
+  - **Stream** — the assembled reply, rendered as Markdown with a word
+    fade-in effect as chunks arrive (plain-text toggle included).
+  - **Timeline** — one row per SSE event, timestamped, virtualized.
+  - **Raw** — the wire as sent: response head + every event block.
+  - **Metrics** — TTFT, total time, chunk count, tokens/s, usage (or a
+    chars/4 `est.` when the provider reports none), and a bar chart of
+    inter-chunk intervals (stalls read as tall bars).
+- **History**: every finished run is persisted (≤ 200) with its request
+  snapshot and captured views. Open one to inspect it read-only, or re-run it
+  — the request replays exactly as recorded, with the API key resolved fresh
+  from your library at send time.
+- **Copy as cURL** (real or masked key), **⌘R** to re-send, Stop mid-stream,
+  streaming Markdown, light/dark themes that follow the system.
+
+## Security notes
+
+- `library.json` stores API keys **in plaintext** in your app-data directory —
+  it is your own config store, like Postman's local vault.
+- `history.jsonl` **never** stores the Authorization value. Entries keep the
+  request fields and reference the owning doc; re-run reads the key from the
+  library at send time. Deleting the doc disables re-run for its entries.
+
+## Build & run
+
+Requires Rust stable and a platform GPUI supports (macOS is the development
+platform; Linux needs the usual GPUI system packages, e.g. Vulkan).
+
+```bash
+cargo run
+```
+
+```bash
+cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --check
+```
+
+## Trying it without a provider
+
+A mock SSE server ships in `scripts/`:
+
+```bash
+python3 -I scripts/mock_sse.py --port 8787 --delay-ms 120 --chunks 40            # chat completions
+python3 -I scripts/mock_sse.py --port 8787 --api responses --delay-ms 120        # responses typed events
+```
+
+Then in sseva: create a request, set the host to the `localhost:8787` preset,
+pick the matching protocol, and Send.
+
+## Data on disk
+
+Everything lives under the OS app-data dir (e.g.
+`~/Library/Application Support/sseva/`): `settings.json` (theme, split
+positions), `library.json` (request library), `history.jsonl` (runs).
+
+## License
+
+GPL-3.0. Built on [gpui-kit](https://github.com/longbridge/gpui-kit)
+(Apache-2.0, one-way compatible with GPL-3.0).

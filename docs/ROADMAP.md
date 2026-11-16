@@ -1,7 +1,7 @@
 # sseva Roadmap
 
-> **Status**: M3 complete — awaiting user review (Responses API + Markdown rendering)
-> **Next**: after M3 review → M4 History + polish (history.jsonl, re-run, Plot, README)
+> **Status**: M4 complete — V1 feature set done, awaiting user review (History + polish)
+> **Next**: after M4 review → V1 shipped; V1.1 (Anthropic Messages, tool-call views) is the next major
 >
 > Working rules: check items off as they land (hard DoD); scope changes get recorded in the Change log with a date. See AGENTS.md for design constraints and architecture.
 
@@ -46,10 +46,10 @@
 - [x] Decode unit tests + user smoke test on a real endpoint (2026-11-16; `tests/responses_test.rs` decode/build/round-trip + runner e2e with typed events; mock_sse.py `--api responses`; real-endpoint smoke lands with user review)
 
 ### M4 — History + polish
-- [ ] history.jsonl persistence (≤200) + list + detail (read-only response views)
-- [ ] Re-run (resolve key from endpoint at send time)
-- [ ] `Plot` chunk timeline bar; usage `est.` badge; empty states; ⌘R re-run
-- [ ] README + AGENTS.md final pass
+- [x] history.jsonl persistence (≤200) + list + detail (read-only response views) (2026-11-16; entry = request snapshot minus auth + outcome + captured views; payload caps text 64 KiB / raw 128 KiB / timeline 1000 rows; sidebar History section newest-first; the response views render from a borrowed `RunView` fed by either the live run or an entry)
+- [x] Re-run (resolve key from the owning library doc at send time) (2026-11-16; entry stores `doc_id`, `Library::find_doc` resolves the live key; re-run button disabled when the doc was deleted — history never stores the key)
+- [x] `Plot` chunk timeline bar; usage `est.` badge; empty states; ⌘R re-run (2026-11-16; Metrics tab gains a `BarChart` of inter-chunk intervals (`MetricsAccumulator::chunk_marks`, first 1000 kept); est. badge + empty states landed with M2/M1; ⌘R/ctrl-R bound to the Send action with a status-bar hint)
+- [x] README + AGENTS.md final pass (2026-11-16)
 
 ## V1.1
 - Anthropic Messages protocol
@@ -69,6 +69,7 @@
 - Collection sharing / import-export
 
 ## Change log
+- 2026-11-16: M4 complete — V1 shipped. Core: `history.rs` (`HistoryEntry` request snapshot **without auth** + outcome + text/raw/timeline/metrics, `HistoryStore` jsonl newest-first cap 200, payload caps, `format_ts`; `TimelineRow` moved here), `metrics.rs` gains serde + `chunk_marks`/`chunk_gaps()` (first 1000 marks feed the interval chart), `library.rs` gains `find_doc` (history re-run resolves the live key by `doc_id`). UI: `RunState` carries the request snapshot + wall-clock start; `record_history` fires once per terminal run (done/failed/cancelled); response views render from a borrowed `RunView` (live run or read-only history entry — same Stream/Timeline/Raw/Metrics code, failure banner included); history detail gets a re-run button (disabled when the owning doc is gone) + timestamp in the tab suffix; sidebar gains a History section (status dot · name · HH:MM/MM-DD); Metrics tab gains a chunk-interval `BarChart`; ⌘R/ctrl-R bound via `gpui_kit::actions!` + `bind_keys` + root `on_action`, with a status-bar hint. `main.rs` unchanged otherwise. Deps: chrono (clock only). README written; AGENTS.md final pass.
 - 2026-11-16: M3 complete. Core: `protocol/responses.rs` (typed `event:`/`type` dispatch → StreamItem; `response.output_text.delta`, `response.completed`/`incomplete` usage `input_tokens`/`output_tokens` → prompt/completion, `response.failed` + bare `error`, non-stream body assembles `output[].content[].output_text`), `ProtocolKind` (serde `chat_completions`|`responses`, default chat — library.json backward compatible) on `RequestDoc`, request.rs gains `responses_{body,url,request}`, `parse_responses_body` and protocol dispatchers `build_body`/`build_request`/`build_url`/`parse_body`; `chat_completions_headers` renamed `request_headers` (protocol-neutral); runner takes `Box<dyn Protocol>`. UI: protocol dropdown in the connection row (regenerates Raw JSON on switch), Stream tab md/txt toggle rendering `TextView::markdown(...).stream_fade(true)` (fit-content inside the external scroller; padding on the TextView, autoscroll guards unchanged), timeline summaries for typed events (`response.output_text.delta · text`). `scripts/mock_sse.py --api {chat,responses}`; reply now carries markdown (bold/list/code fence/link) for eyeballing.
 - 2026-11-16: M2 complete. Core: `sse.rs` (incremental parser: CRLF/LF, multi-line data, comments, EOF flush), `protocol/{mod,chat}.rs` (`Protocol::decode` trait + Chat Completions decoder incl. non-streaming `message.content` and mid-stream `error.message`), `metrics.rs` (ms-in accumulator, chars/4 `est.`), `error.rs`, `runner.rs` (ureq 3 on a std thread, `http_status_as_error(false)`, `timeout_per_read(60s)`, triple cancel). `stream_options.include_usage` is sent when streaming. UI: third impl block `ui/workspace/response_pane.rs` (Stream/Timeline/Raw/Metrics + failure banner), RunState lives on Workspace, Send↔Stop swap, live status bar (dot + `streaming · 3.2s · 12.4 tok/s` style). Caps: text/raw ≤ 2 MiB, timeline ≤ 10000. Deps: ureq 3, async-channel 2. `scripts/mock_sse.py` for manual runs.
 - 2026-11-16: M1 complete. Messages/Params/Headers editors + Raw JSON + Copy-as-cURL landed. UI split: `ui/workspace.rs` (root, sidebar, library state) + `ui/workspace/request_pane.rs` (request pane impl block on the same Workspace entity). Editor entities are index-aligned with the doc and rebuilt on selection change / structural edits / tab entry; raw JSON is source of truth while its tab is open (live parse → doc; invalid text shows an inline error and never touches the doc). New core: `chat_completions_url/headers`, `parse_chat_completions_body`, `core/curl.rs` (POSIX quoting, `mask_secret`). gpui-kit now uses the `syntect` feature (JSON highlighting in the raw editor); shell-words added as a dev-dependency to prove the exported cURL re-parses.

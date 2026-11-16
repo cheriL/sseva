@@ -1,12 +1,15 @@
 //! Response pane: Stream / Timeline / Raw / Metrics views of the current run
 //! (third `impl Workspace` block, same entity; state lives in workspace.rs).
+//! The views render from a borrowed [`RunView`] — the live run or a
+//! read-only history entry feeds the same code.
 
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
+    chart::BarChart,
     h_flex,
     scroll::ScrollableElement as _,
     tab::{Tab, TabBar},
@@ -15,7 +18,24 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use sseva::core::error::RunError;
+use sseva::core::history::TimelineRow;
+use sseva::core::metrics::MetricsAccumulator;
+
 use super::Workspace;
+
+/// What the response views read: the live run, or a persisted history entry
+/// (`now_ms` is the elapsed reference; finished runs carry `ended_ms`, so a
+/// history view passes 0).
+pub(super) struct RunView<'a> {
+    pub text: &'a str,
+    pub raw: &'a str,
+    pub timeline: &'a [TimelineRow],
+    pub metrics: &'a MetricsAccumulator,
+    /// One-line failure summary; renders the danger banner.
+    pub error: Option<String>,
+    pub now_ms: u64,
+}
 
 pub(super) fn fmt_ms(ms: u64) -> String {
     if ms < 1000 {
@@ -43,8 +63,66 @@ pub(super) fn fmt_tokens(tokens: u64) -> String {
 
 impl Workspace {
     pub(crate) fn render_response_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        // A selected history entry is shown read-only until the next run or
+        // doc selection clears it.
+        let history_entry = self
+            .selected_history
+            .as_deref()
+            .and_then(|id| self.history.entries.iter().find(|e| e.id == id));
+
+        let (view, rerun) = if let Some(entry) = history_entry {
+            (
+                RunView {
+                    text: &entry.text,
+                    raw: &entry.raw,
+                    timeline: &entry.timeline,
+                    metrics: &entry.metrics,
+                    error: entry.error.clone(),
+                    now_ms: 0,
+                },
+                // Re-run needs the owning doc alive — it resolves the API key.
+                Some((
+                    entry.id.clone(),
+                    self.library.find_doc(&entry.doc_id).is_some(),
+                    sseva::core::history::format_ts(entry.ts_ms),
+                )),
+            )
+        } else if let Some(run) = self.run.as_ref() {
+            (
+                RunView {
+                    text: &run.text,
+                    raw: &run.raw,
+                    timeline: &run.timeline,
+                    metrics: &run.metrics,
+                    error: run.error.as_ref().map(RunError::summary),
+                    now_ms: run.started.elapsed().as_millis() as u64,
+                },
+                None,
+            )
+        } else {
+            let tabs = TabBar::new("response-tabs")
+                .selected_index(self.response_tab)
+                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                    this.response_tab = *index;
+                    cx.notify();
+                }))
+                .child(Tab::new().label("Stream"))
+                .child(Tab::new().label("Timeline"))
+                .child(Tab::new().label("Raw"))
+                .child(Tab::new().label("Metrics"));
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .child(tabs)
+                .child(no_run(cx))
+                .into_any_element();
+        };
+
+        let tab = self.response_tab;
+        let markdown = self.stream_markdown;
         let mut tabs = TabBar::new("response-tabs")
-            .selected_index(self.response_tab)
+            .selected_index(tab)
             .on_click(cx.listener(|this, index: &usize, _, cx| {
                 this.response_tab = *index;
                 cx.notify();
@@ -53,46 +131,62 @@ impl Workspace {
             .child(Tab::new().label("Timeline"))
             .child(Tab::new().label("Raw"))
             .child(Tab::new().label("Metrics"));
-        if self.response_tab == 0 {
-            // Stream-tab suffix: md (rendered markdown) / txt (plain) toggle.
-            let markdown = self.stream_markdown;
-            tabs = tabs.suffix(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        if markdown {
-                            Button::new("stream-md").secondary()
-                        } else {
-                            Button::new("stream-md").ghost()
-                        }
+
+        // Suffix: history re-run + timestamp; md/txt toggle on the Stream tab.
+        let mut suffix = h_flex().gap_1();
+        if let Some((id, can_rerun, ts)) = rerun {
+            suffix = suffix
+                .child(
+                    Button::new("history-rerun")
+                        .ghost()
                         .xsmall()
-                        .label("md")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.stream_markdown = true;
-                            cx.notify();
+                        .icon(IconName::RotateCcw)
+                        .disabled(!can_rerun)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.rerun_history(&id, cx);
                         })),
-                    )
-                    .child(
-                        if markdown {
-                            Button::new("stream-txt").ghost()
-                        } else {
-                            Button::new("stream-txt").secondary()
-                        }
-                        .xsmall()
-                        .label("txt")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.stream_markdown = false;
-                            cx.notify();
-                        })),
-                    ),
-            );
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(ts),
+                );
         }
+        if tab == 0 {
+            suffix = suffix
+                .child(
+                    if markdown {
+                        Button::new("stream-md").secondary()
+                    } else {
+                        Button::new("stream-md").ghost()
+                    }
+                    .xsmall()
+                    .label("md")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stream_markdown = true;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    if markdown {
+                        Button::new("stream-txt").ghost()
+                    } else {
+                        Button::new("stream-txt").secondary()
+                    }
+                    .xsmall()
+                    .label("txt")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stream_markdown = false;
+                        cx.notify();
+                    })),
+                );
+        }
+        tabs = tabs.suffix(suffix);
+
         let mut pane = v_flex().size_full().min_h_0().min_w_0().child(tabs);
-        if self.run.is_none() {
-            return pane.child(no_run(cx)).into_any_element();
-        }
         // Failure banner (status + provider message); the body is in Raw.
-        if let Some(error) = self.run.as_ref().and_then(|run| run.error.clone()) {
+        if let Some(error) = view.error.clone() {
             pane = pane.child(
                 h_flex()
                     .items_center()
@@ -106,37 +200,28 @@ impl Workspace {
                             .text_size(px(14.))
                             .text_color(cx.theme().danger),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().danger)
-                            .child(error.summary()),
-                    ),
+                    .child(div().text_sm().text_color(cx.theme().danger).child(error)),
             );
         }
-        let content = match self.response_tab {
-            0 => self.render_stream_view(cx),
-            1 => self.render_timeline_view(cx),
-            2 => self.render_raw_view(cx),
-            _ => self.render_metrics_view(cx),
+        let content = match tab {
+            0 => Self::render_stream_view(&view, &self.stream_scroll, markdown),
+            1 => Self::render_timeline_view(&view, &self.timeline_scroll),
+            2 => Self::render_raw_view(&view, &self.raw_scroll, cx),
+            _ => Self::render_metrics_view(&view, cx),
         };
         pane.child(content).into_any_element()
     }
 
-    fn render_stream_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(run) = self.run.as_ref() else {
-            return no_run(cx).into_any_element();
-        };
-        let scroll = self.stream_scroll.clone();
+    fn render_stream_view(view: &RunView, scroll: &ScrollHandle, markdown: bool) -> AnyElement {
         // Padding on the inner child, never on the scroller: gpui counts
         // padded content in scroll_max, and residuals make
         // scroll_to_bottom shift short content up (first line clipped).
-        let content = if self.stream_markdown {
+        let content = if markdown {
             // Stateless markdown facade: state is cached per element id, and a
             // text that extends the previous frame appends (stream fade); a
             // different text replaces at once. Fit-content mode sizes to the
             // document so the outer scroller does the scrolling.
-            TextView::markdown("stream-md", run.text.clone())
+            TextView::markdown("stream-md", view.text.to_string())
                 .stream_fade(true)
                 .p_4()
                 .w_full()
@@ -145,27 +230,23 @@ impl Workspace {
             div()
                 .p_4()
                 .w_full()
-                .child(run.text.clone())
+                .child(view.text.to_string())
                 .into_any_element()
         };
         div()
             .id("stream-scroll")
-            .track_scroll(&scroll)
+            .track_scroll(scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .vertical_scrollbar(&scroll)
+            .vertical_scrollbar(scroll)
             .child(content)
             .into_any_element()
     }
 
-    fn render_timeline_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(run) = self.run.as_ref() else {
-            return no_run(cx).into_any_element();
-        };
-        let rows = Rc::new(run.timeline.clone());
+    fn render_timeline_view(view: &RunView, scroll: &UniformListScrollHandle) -> AnyElement {
+        let rows = Rc::new(view.timeline.to_vec());
         let count = rows.len();
-        let scroll = self.timeline_scroll.clone();
         uniform_list("timeline-list", count, move |range, _window, cx| {
             range
                 .map(|ix| {
@@ -204,25 +285,21 @@ impl Workspace {
                 })
                 .collect::<Vec<_>>()
         })
-        .track_scroll(&scroll)
+        .track_scroll(scroll)
         .flex_1()
         .min_h_0()
         .into_any_element()
     }
 
-    fn render_raw_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(run) = self.run.as_ref() else {
-            return no_run(cx).into_any_element();
-        };
-        let scroll = self.raw_scroll.clone();
+    fn render_raw_view(view: &RunView, scroll: &ScrollHandle, cx: &Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         div()
             .id("raw-scroll")
-            .track_scroll(&scroll)
+            .track_scroll(scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .vertical_scrollbar(&scroll)
+            .vertical_scrollbar(scroll)
             // Padding inside the content, same reason as the stream view.
             .child(
                 div()
@@ -230,24 +307,17 @@ impl Workspace {
                     .w_full()
                     .text_xs()
                     .font_family(mono)
-                    .child(run.raw.clone()),
+                    .child(view.raw.to_string()),
             )
             .into_any_element()
     }
 
-    fn render_metrics_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(run) = self.run.as_ref() else {
-            return no_run(cx).into_any_element();
-        };
-        let metrics = &run.metrics;
-        let now = run.started.elapsed().as_millis() as u64;
+    fn render_metrics_view(view: &RunView, cx: &Context<Self>) -> AnyElement {
+        let metrics = view.metrics;
+        let now = view.now_ms;
         let (tokens, estimated) = metrics.completion_tokens();
 
-        let mut row = h_flex()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .items_start()
+        let mut stats = h_flex()
             .flex_wrap()
             .gap_8()
             .p_4()
@@ -291,9 +361,35 @@ impl Workspace {
                 )
             });
         if let Some(prompt) = metrics.prompt_tokens() {
-            row = row.child(stat(fmt_tokens(prompt), "prompt tok", cx));
+            stats = stats.child(stat(fmt_tokens(prompt), "prompt tok", cx));
         }
-        row.into_any_element()
+
+        // Chunk-interval bars: the first bar is the wait to the first chunk,
+        // later bars the gap to the previous chunk — stalls read as tall bars.
+        let gaps = metrics.chunk_gaps();
+        if gaps.len() < 2 {
+            return v_flex().flex_1().min_h_0().child(stats).into_any_element();
+        }
+        let bars: Vec<(usize, f64)> = gaps
+            .iter()
+            .enumerate()
+            .map(|(i, gap)| (i, *gap as f64))
+            .collect();
+        let accent = cx.theme().primary;
+        let chart = BarChart::new(bars)
+            .band(|item| item.0.to_string())
+            .value(|item| item.1)
+            .interactive(false)
+            .label_axis(false)
+            .value_axis(true)
+            .value_tick_format(|ms| format!("{ms:.0}ms"))
+            .fill(move |_, _, _, _| accent);
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(stats)
+            .child(div().flex_1().min_h_0().px_4().pb_4().child(chart))
+            .into_any_element()
     }
 }
 

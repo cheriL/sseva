@@ -1,5 +1,6 @@
 pub mod curl;
 pub mod error;
+pub mod history;
 pub mod library;
 pub mod metrics;
 pub mod paths;

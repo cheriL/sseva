@@ -6000,6 +6000,7 @@ name = "sseva"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "chrono",
  "dirs 7.0.0",
  "gpui-kit",
  "serde",
