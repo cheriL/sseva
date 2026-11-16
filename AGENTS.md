@@ -41,6 +41,7 @@ python3 -I scripts/mock_sse.py --port 8787 --delay-ms 120 --chunks 40   # manual
 3. **No screenshot self-testing for layout/visual changes.** The user opens the app and eyeballs it. Claude verifies only non-visually (`cargo test` / clippy / logic). After UI changes, tell the user to `cargo run`.
 4. Update ROADMAP.md checkboxes **immediately** when a feature lands — part of the definition of done.
 5. Run a `kill-ai-slop` self-check at the end of each milestone.
+6. **Commit style**: conventional-commit prefix (`feat:` / `fix:` / `docs:` / `refactor:` / `test:` / `chore:`), message is 1–2 sentences total, no bullet-list breakdowns or explanatory filler.
 
 ## Design constraints
 
