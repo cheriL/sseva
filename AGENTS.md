@@ -1,0 +1,88 @@
+# AGENTS.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository. Keep this file in **English**.
+
+## What this is
+
+sseva — a desktop client for debugging LLM API calls: Postman's mental model, verticalized for LLM streaming. V1 targets **OpenAI Chat Completions + OpenAI Responses** with first-class SSE inspection (TTFT, per-chunk timeline, tokens/s, usage).
+
+Stack: Rust, `gpui-kit =0.9.1` (**pinned**; built on Zed's GPUI — do not add a direct `gpui-pre` dep). **No tokio**: HTTP is `ureq 3` on a dedicated thread bridged to the UI via `async-channel` + `cx.spawn_in` consumer loop. All business logic lives in `src/core/` (zero gpui imports, unit-testable); `src/ui/` is the gpui layer only.
+
+gpui-kit has **no MCP server**. Full AI-friendly docs: `https://gpui-kit.com/llms-full.txt` (~4 MB — page through with WebFetch + `offset`). Component docs: `https://gpui-kit.com/component/<name>`. Verify a component exists before using it — the site's examples occasionally drift from the real API (read `~/.cargo/registry/src/*/gpui-component-0.9.1/src/` when unsure).
+
+**gpui-kit gotchas (hit during M0a):**
+- `h_flex()` = `flex_row().items_center()` — children are VERTICALLY CENTERED. For full-height panes side by side (sidebar + main column) override with `.items_stretch()`, else the column collapses to content height and floats mid-row (manifested as big empty bands above/below the panes).
+- `v_flex()` = `flex_col()` only (no cross-axis default).
+- Scrolling: `.overflow_y_scrollbar()` (from `component::scroll::ScrollableElement`), not gpui's `overflow_y_scroll`.
+- Icons: use `gpui_kit::assets::IconName` (full Lucide catalog) + register `assets::AllAssets`; the `component::IconName` re-export is a small compat subset.
+- Kit `Sidebar` component enforces its own width (255px default, internal collapse layout) — unusable inside `resizable_panel`. sseva renders its own sidebar (`ui/workspace.rs`).
+- Resizable splits: `h_resizable/v_resizable(id).with_state(&Entity<ResizableState>)` + `resizable_panel().size(px).size_range(..).fixed()`; groups are NOT `Styled` (wrap in a div if you need flex sizing); persist via `cx.subscribe(&state, … ResizablePanelEvent::Resized)` + `state.read(cx).sizes()`. Panel content must set `.size_full()` itself — the panel is a flex row and its children default to content width (manifested as panes shrinking to content width with empty space at the window's right edge).
+- Kit `Combobox` is a **selection** component — typed text is a search query, never a value. For "presets + free input" use `Input` + a chevron `Button::dropdown_menu` (PopupMenuItem::new(..).on_click(..)).
+- `TabBar::suffix(impl IntoElement)` takes the element directly, not a builder closure. Dropdown-menu closures get no listener context — capture `cx.entity().downgrade()` and `weak.update(cx, ..)` inside `on_click`.
+- Inputs: `InputState::new(window, cx).default_value(..).placeholder(..).masked(bool).validate(fn)`; `set_value(..)` does NOT emit `InputEvent::Change` (programmatic writes never loop). Subscribe `InputEvent::{Change, PressEnter, Blur}` for write-through. `TextareaState` = same engine + `.auto_grow(min, max)`; `EditorState` + `.language("json")` (needs the kit `syntect` feature) for the code editor.
+- Controlled widgets (`Switch`, `Checkbox`) call back with the *requested* state (`Fn(&bool, &mut Window, &mut App)`) — write it into state and `cx.notify()` yourself.
+
+## Commands
+
+```bash
+cargo build                 # first build is slow (GPUI tree)
+cargo run                   # launch the app
+cargo test                  # all tests
+cargo test sse              # one suite
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+python3 -I scripts/mock_sse.py --port 8787 --delay-ms 120 --chunks 40   # manual SSE test server (M2+)
+```
+
+## Working rules (user constraints — hard)
+
+1. **Read `docs/ROADMAP.md` before starting any dev task.** Check what's done, what's next.
+2. **Per-item review gate**: after finishing each roadmap item, report to the user (what was done, how verified, what's next) and **wait for their review** before continuing.
+3. **No screenshot self-testing for layout/visual changes.** The user opens the app and eyeballs it. Claude verifies only non-visually (`cargo test` / clippy / logic). After UI changes, tell the user to `cargo run`.
+4. Update ROADMAP.md checkboxes **immediately** when a feature lands — part of the definition of done.
+5. Run a `kill-ai-slop` self-check at the end of each milestone.
+
+## Design constraints
+
+UI principle: **"Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining."** No captions/helper text. State is expressed by color, icons, inline values, hierarchy — metrics read `214ms · 42 tok/s`, never `Latency: 214ms`.
+
+Accent (user-locked 2026-11-13): light theme teal **`#009689`**, dark theme teal **`#5BC8C2`**. Light theme = white + grays + teal; dark theme = black + teal. Default follows the system; a manual choice persists and overrides.
+
+Token table (maps onto gpui-kit `ThemeColor`: accent family → `primary*` + `accent`, surface → `sidebar` + `title_bar` + `status_bar`, elevated → `popover`):
+
+| token | light | dark |
+|---|---|---|
+| accent | `#009689` | `#5BC8C2` |
+| accent_hover / accent_active | `#00AC9E` / `#007D72` | `#6FD4CE` / `#4FB3AD` |
+| accent_foreground | `#FFFFFF` | `#04110F` |
+| background | `#FFFFFF` | `#0A0C0D` |
+| surface | `#F5F6F7` | `#141718` |
+| elevated | `#FFFFFF` + border | `#1B1F21` |
+| border | `#E3E6E8` | `#262C2F` |
+| foreground | `#1A1D20` | `#F2F4F5` |
+| secondary | `#6B7280` | `#9AA3A9` |
+| success / warning / danger | `#3E9B6C` / `#C98A1E` / `#D25549` | `#4CBF87` / `#E0A64A` / `#E06B60` |
+| selection | `#009689` @ 18% | `#52B5B7` @ 28% |
+
+Theme application (verified against gpui-kit source): `Theme::change(mode, …)` first, then a **second** `Theme::update(cx, |t| …)` — custom colors only stick in the second update after a mode switch. `settings.json` stores `"light" | "dark" | "system"`.
+
+Layout (three-pane Postman-style, IA pivot 2026-11-13 — no global endpoints):
+- **TitleBar**: brand + theme toggle only. Kept minimal on purpose; a future workspace concept may claim it.
+- **Sidebar**: request library — folders of saved request configs (a saved item = full request doc: host, model, auth, params, messages, headers) + a History section (past runs) below.
+- **Request pane** (center top): connection row — host combo (built-in vendor presets: OpenAI / DeepSeek / GLM / Kimi / Ollama / custom free input) + model + auth (key) + Send — above tabs (Messages / Params / Headers / Raw JSON; future Tools / Schema). Host/auth strings must stay raw `{{variable}}`-renderable — env/variable substitution is reserved (env concept = V2).
+- **Response pane** (center bottom): tabs (Stream / Timeline / Raw / Metrics; future Compare).
+- **Bottom status bar**: live connection / proxy / last-run state — layout explains, no labels.
+- All three splits draggable + persisted (M0b).
+
+## Architecture cheat-sheet
+
+- `core/` (no gpui): `paths` · `library` (request library: folders + RequestDoc {name, host, model, auth key, params, messages, headers}, library.json) · `settings` · `presets` (vendor host presets) · `protocol/{mod,chat,responses}` — `trait ProtocolImpl { build_request; decode(SseEvent) -> Vec<StreamItem> }` normalizes both OpenAI protocols so UI/metrics stay protocol-agnostic · `request` (body build, URL + header merge, raw-JSON parse-back; `{{var}}` rendering reserved) · `sse` (incremental parser: CRLF/LF, multi-line `data:`, `[DONE]`) · `runner` (ureq blocking read loop on `std::thread` → `async-channel` → `cx.spawn_in` consumer) · `metrics` (pure fns: TTFT, tokens/s, chars÷4 estimate) · `history` (history.jsonl, cap 200) · `curl` (POSIX quoting, `mask_secret`) · `error`
+- `ui/`: `workspace.rs` is the root Render + library state machine + sidebar; `workspace/request_pane.rs` is a second `impl Workspace` block (request pane + editor sync — same entity, split for file size). Editor entities (message textareas, header key/value inputs, params inputs, raw JSON editor) are index-aligned with the selected doc; **rebuilt on selection change, structural edits, and tab entry**; edits write through to library.json. While the Raw JSON tab is open it is the source of truth (live parse → doc; invalid text → inline error, doc untouched); leaving it refreshes the conn/params inputs. `theme.rs` applies palettes.
+- Cancellation (Stop): `AtomicBool` between reads + dropping the `Task` (closes the channel — authoritative) + `timeout_per_read(60s)`.
+- Memory caps: raw event ring ≤ 5000, assembled text ≤ 2 MiB, timeline ≤ 10000.
+- History **never** persists the Authorization value — store `endpoint_id`, resolve the key at re-run time.
+- Compile-time TODOs (resolve at first compile, fallbacks noted): ureq 3 body reader accessor (expect `resp.into_parts().1.as_reader()`).
+
+## License
+
+GPL-3.0. gpui-kit is Apache-2.0 (one-way compatible) — note in README when written.

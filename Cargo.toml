@@ -1,0 +1,14 @@
+[package]
+name = "sseva"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dirs = "7.0.0"
+gpui-kit = { version = "=0.9.1", features = ["syntect"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+shell-words = "1"

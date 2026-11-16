@@ -1,0 +1,28 @@
+mod ui;
+
+use gpui_kit::assets;
+use gpui_kit::component::TitleBar;
+use gpui_kit::{
+    AppContext, Bounds, WindowBounds, WindowOptions, application, init, open_window, px, size,
+};
+use sseva::core::settings::Settings;
+
+fn main() {
+    application().with_assets(assets::AllAssets).run(|cx| {
+        init(cx);
+
+        let settings = Settings::load();
+
+        let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..TitleBar::window_options()
+        };
+
+        open_window(options, cx, |window, cx| {
+            ui::theme::apply_choice(settings.theme, Some(window), cx);
+            cx.new(|cx| ui::Workspace::new(settings, window, cx))
+        })
+        .expect("failed to open window");
+    });
+}
