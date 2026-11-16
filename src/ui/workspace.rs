@@ -601,9 +601,18 @@ impl Workspace {
                     }
                 }
                 if run.status == RunStatus::Streaming {
-                    self.stream_scroll.scroll_to_bottom();
-                    self.raw_scroll.scroll_to_bottom();
-                    self.timeline_scroll.scroll_to_bottom();
+                    // Pin to bottom only when the view actually overflows;
+                    // scrolling non-overflowing content shifts it up and
+                    // clips the first line.
+                    if self.stream_scroll.max_offset().y > px(0.) {
+                        self.stream_scroll.scroll_to_bottom();
+                    }
+                    if self.raw_scroll.max_offset().y > px(0.) {
+                        self.raw_scroll.scroll_to_bottom();
+                    }
+                    if self.timeline_scroll.is_scrollable() {
+                        self.timeline_scroll.scroll_to_bottom();
+                    }
                 }
             }
             RunnerEvent::Done { elapsed_ms } => {

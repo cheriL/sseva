@@ -99,8 +99,10 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .vertical_scrollbar(&scroll)
-            .p_4()
-            .child(div().w_full().child(run.text.clone()))
+            // Padding on the inner child, never on the scroller: gpui counts
+            // padded content in scroll_max, and residuals make
+            // scroll_to_bottom shift short content up (first line clipped).
+            .child(div().p_4().w_full().child(run.text.clone()))
             .into_any_element()
     }
 
@@ -165,9 +167,10 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .vertical_scrollbar(&scroll)
-            .p_4()
+            // Padding inside the content, same reason as the stream view.
             .child(
                 div()
+                    .p_4()
                     .w_full()
                     .text_xs()
                     .font_family(mono)
