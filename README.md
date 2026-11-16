@@ -7,10 +7,12 @@ timeline, tokens/s, and usage.
 
 ## Features
 
-- **Two wire protocols**: OpenAI Chat Completions and OpenAI Responses —
-  picked per request as the URL path (`/v1/chat/completions` or
-  `/v1/responses`) spliced after the host. Any OpenAI-compatible host works
-  (OpenAI, DeepSeek, GLM, Kimi, Ollama, local mocks).
+- **Three wire protocols**: OpenAI Chat Completions, OpenAI Responses, and
+  Anthropic Messages — picked per request as the URL path
+  (`/v1/chat/completions`, `/v1/responses`, or `/v1/messages`) spliced after
+  the host. Any OpenAI-compatible host works (OpenAI, DeepSeek, GLM, Kimi,
+  Ollama, local mocks); Anthropic requests pin `anthropic-version` and lift
+  system messages automatically.
 - **Request builder**: messages (system/user/assistant), params, custom
   headers with a built-in auth-header row (`Authorization: Bearer` by
   default; `x-api-key` / `api-key` for Anthropic-style providers) — or edit
@@ -64,10 +66,12 @@ A mock SSE server ships in `scripts/`:
 ```bash
 python3 -I scripts/mock_sse.py --port 8787 --delay-ms 120 --chunks 40            # chat completions
 python3 -I scripts/mock_sse.py --port 8787 --api responses --delay-ms 120        # responses typed events
+python3 -I scripts/mock_sse.py --port 8787 --api anthropic --delay-ms 120        # anthropic typed events
 ```
 
 Then in sseva: create a request, set the host to the `localhost:8787` preset,
-pick the matching path (`/v1/chat/completions` or `/v1/responses`), and Send.
+pick the matching path (`/v1/chat/completions`, `/v1/responses`, or
+`/v1/messages`), and Send.
 
 ## Data on disk
 

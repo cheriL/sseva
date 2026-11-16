@@ -29,9 +29,10 @@ use sseva::core::history::{HistoryEntry, HistoryStatus, HistoryStore, TimelineRo
 use sseva::core::library::{Folder, Library, RequestDoc, new_id};
 use sseva::core::metrics::{MetricsAccumulator, Usage};
 use sseva::core::protocol::chat::ChatCompletions;
+use sseva::core::protocol::messages::Anthropic;
 use sseva::core::protocol::responses::Responses;
 use sseva::core::protocol::{Protocol, ProtocolKind, StreamItem};
-use sseva::core::request::{AuthHeaderKind, build_request, models_url, request_headers};
+use sseva::core::request::{AuthHeaderKind, build_request, doc_headers, models_url};
 use sseva::core::runner::{self, RunnerEvent, spawn_run};
 use sseva::core::settings::{Settings, ThemeChoice};
 
@@ -421,7 +422,7 @@ impl Workspace {
             return;
         };
         let url = models_url(&doc.host);
-        let headers = request_headers(doc.auth_header, &doc.auth, &doc.headers);
+        let headers = doc_headers(&doc);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -668,6 +669,7 @@ impl Workspace {
         let protocol: Box<dyn Protocol> = match doc.protocol {
             ProtocolKind::ChatCompletions => Box::new(ChatCompletions),
             ProtocolKind::Responses => Box::new(Responses),
+            ProtocolKind::Anthropic => Box::new(Anthropic::default()),
         };
         let (tx, rx) = async_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));

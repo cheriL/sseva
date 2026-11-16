@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Mock OpenAI-compatible SSE server for manual testing (see AGENTS.md).
 
-Streams a Chat Completions (--api chat) or Responses (--api responses)
-reply, then the usage chunk/event and [DONE]. Run with -I so a stray
-json.py in the tree can't shadow stdlib.
+Streams a Chat Completions (--api chat), Responses (--api responses) or
+Anthropic Messages (--api anthropic) reply, then the usage chunk/event and
+the protocol's terminal marker. Run with -I so a stray json.py in the tree
+can't shadow stdlib.
 """
 
 import argparse
@@ -17,6 +18,7 @@ REPLY = (
     "ends with the literal [DONE] sentinel.\n\n"
     "- Chat Completions sends bare `data:` chunks\n"
     "- Responses sends typed `event:` lines\n"
+    "- Anthropic Messages ends with `message_stop`\n"
     "```rust\nfn main() { println!(\"hi\"); }\n```\n"
     "A [link](https://example.com) and `inline code` round it out."
 )
@@ -52,10 +54,13 @@ class Handler(BaseHTTPRequestHandler):
             words = words[: self.server.chunks]
         if self.server.api == "responses":
             self.stream_responses(send, words)
+        elif self.server.api == "anthropic":
+            self.stream_anthropic(send, words)
         else:
             self.stream_chat(send, words)
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+        if self.server.api != "anthropic":
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
 
     def stream_chat(self, send, words: list[str]) -> None:
         send({"id": "chatcmpl-mock", "object": "chat.completion.chunk",
@@ -110,6 +115,29 @@ class Handler(BaseHTTPRequestHandler):
                                      "total_tokens": input_tokens + output_tokens}}},
              event="response.completed")
 
+    def stream_anthropic(self, send, words: list[str]) -> None:
+        send({"type": "message_start",
+              "message": {"id": "msg_mock", "type": "message", "role": "assistant",
+                          "content": [], "model": "claude-mock",
+                          "usage": {"input_tokens": 28, "output_tokens": 1}}},
+             event="message_start")
+        send({"type": "content_block_start", "index": 0,
+              "content_block": {"type": "text", "text": ""}},
+             event="content_block_start")
+        send({"type": "ping"}, event="ping")
+        for word in words:
+            send({"type": "content_block_delta", "index": 0,
+                  "delta": {"type": "text_delta", "text": word + " "}},
+                 event="content_block_delta")
+            time.sleep(self.server.delay_ms / 1000)
+        send({"type": "content_block_stop", "index": 0},
+             event="content_block_stop")
+        send({"type": "message_delta",
+              "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+              "usage": {"output_tokens": len(REPLY) // 4}},
+             event="message_delta")
+        send({"type": "message_stop"}, event="message_stop")
+
     def log_message(self, *args) -> None:  # quiet
         pass
 
@@ -120,8 +148,8 @@ def main() -> None:
     parser.add_argument("--delay-ms", type=int, default=120)
     parser.add_argument("--chunks", type=int, default=None,
                         help="cap the number of delta chunks (default: all words)")
-    parser.add_argument("--api", choices=("chat", "responses"), default="chat",
-                        help="wire protocol to speak (default: chat)")
+    parser.add_argument("--api", choices=("chat", "responses", "anthropic"),
+                        default="chat", help="wire protocol to speak (default: chat)")
     args = parser.parse_args()
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)

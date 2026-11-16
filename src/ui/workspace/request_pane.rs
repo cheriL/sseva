@@ -545,6 +545,7 @@ impl Workspace {
                                 move |menu, _, _| {
                                     let weak_chat = weak.clone();
                                     let weak_responses = weak.clone();
+                                    let weak_anthropic = weak.clone();
                                     menu.item(
                                         PopupMenuItem::new(ProtocolKind::ChatCompletions.path())
                                             .on_click(move |_, window, cx| {
@@ -566,6 +567,20 @@ impl Workspace {
                                                     this.update(cx, |this, cx| {
                                                         this.set_protocol(
                                                             ProtocolKind::Responses,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(ProtocolKind::Anthropic.path())
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(this) = weak_anthropic.upgrade() {
+                                                    this.update(cx, |this, cx| {
+                                                        this.set_protocol(
+                                                            ProtocolKind::Anthropic,
                                                             window,
                                                             cx,
                                                         );

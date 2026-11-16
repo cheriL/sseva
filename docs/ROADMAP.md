@@ -1,7 +1,7 @@
 # sseva Roadmap
 
-> **Status**: V1 shipped; post-V1 UX fixes in flight (URL-bar connection row + model fetch; sidebar icon tabs; auth row moved into Headers; toast notifications)
-> **Next**: V1.1 (Anthropic Messages, tool-call views)
+> **Status**: V1 shipped + post-V1 UX fixes; V1.1 in flight (Anthropic Messages landed, tool-call views next)
+> **Next**: V1.1 (tool calls / structured outputs debug views)
 >
 > Working rules: check items off as they land (hard DoD); scope changes get recorded in the Change log with a date. See AGENTS.md for design constraints and architecture.
 
@@ -52,10 +52,10 @@
 - [x] README + AGENTS.md final pass (2026-11-16)
 
 ## V1.1
-- Anthropic Messages protocol
-- Tool calls / structured outputs debug views (request tab: Tools / Schema)
-- Prompt library (sidebar section)
-- Connection settings (proxy / timeout / custom CA)
+- [x] Anthropic Messages protocol (2026-11-16; `/v1/messages` third path in the connection row — system messages lift into the top-level `system`, `max_tokens` defaults to 4096, `stop` maps to `stop_sequences`, `anthropic-version` pinned (custom row overrides), decoder merges `message_start` input tokens with `message_delta` output tokens, `message_stop` is the terminal marker (no `[DONE]`), tool-use blocks decode as Ignored until the tool-views item; Anthropic host preset + `mock_sse.py --api anthropic`)
+- [ ] Tool calls / structured outputs debug views (request tab: Tools / Schema)
+- [ ] Prompt library (sidebar section)
+- [ ] Connection settings (proxy / timeout / custom CA)
 
 ## V1.2
 - A/B run compare (response tab: Compare)
@@ -69,6 +69,7 @@
 - Collection sharing / import-export
 
 ## Change log
+- 2026-11-16: V1.1 item 1 — Anthropic Messages protocol. Core: `protocol/messages.rs` (`Anthropic` decoder — stateful: `input_tokens` from `message_start` completes the output-only usage in `message_delta`, so the normalized pair is exact; `text_delta` renders, `input_json_delta`/tool blocks stay Ignored (Timeline/Raw still show them) until the tool-views item; `message_stop` = Done, no `[DONE]` on this wire but honored for anthropic-compatible gateways; non-stream `type:"message"` bodies assemble `content[]` text blocks), `ProtocolKind::Anthropic` (serde `anthropic`; library.json backward compatible), request.rs gains `anthropic_{body,url,headers,request}` + `parse_anthropic_body` + `doc_headers` (protocol-aware header set — Send and the models fetch share it, so `/v1/models` on an Anthropic doc carries `anthropic-version` too; custom row overrides) and wires all four dispatchers. UI: third path in the connection-row dropdown (`/v1/messages`), Anthropic host preset, decoder picked at send time. `mock_sse.py --api anthropic`. Tests: `tests/anthropic_test.rs` (16) + `anthropic_stream_end_to_end` (wire asserts `POST /v1/messages` + version header + key).
 - 2026-11-16: Post-V1 UX fix (user review): connection row rebalanced — the model field widens to 360px (model ids read in full) while the host URL bar stays flex-adaptive over the remaining space; Headers auth row rebuilt — the header-name dropdown uses `Button::dropdown_caret(true)` (label left, caret right — combobox look) and the key sits in a bordered composite showing the applied scheme as a muted `Bearer` prefix (Authorization only — added automatically, preventing the manual-retype that produced `Bearer Bearer …` 401s) with the eye toggle inside.
 - 2026-11-16: Post-V1 UX fix (user review): toasts moved to the bottom-right — `ui/theme.rs` now sets `Theme.notification.placement = Anchor::BottomRight` with a bottom margin clearing the 26px status bar (`apply` takes `&mut Theme`, re-applied on every mode switch). The models-fetch auth guarantee is now wire-tested: `drain_request` returns the request head, `serve_once_inspecting` hands it to the test, and `fetch_models_end_to_end` asserts `GET /v1/models` carries `x-api-key` (the UI passes `request_headers(doc.auth_header, doc.auth, doc.headers)` — the same chain as Send, so the header was already carried).
 - 2026-11-16: Post-V1 UX fix (user request): toast notifications for request interactions — `main.rs` wraps the Workspace in kit `component::Root` (mounts the notification layer; required for `window.push_notification`). Fetch-models reports success (`fetched N models`) or failure as themed toasts (`Notification::{success,error}`, 5 s auto-hide with hover pause, one replace-slot per kind via `.id::<T>()`); errors no longer render inside the model dropdown (`model_fetch_error` field removed). Send/⌘R/re-run failures toast `RunError::summary()` from all three failure branches (mid-stream provider error, HTTP, transport); successful sends and user Stop stay silent — the response pane is the feedback. Async pushes go through `cx.spawn_in(window, …)` + `AsyncWindowContext::update`.

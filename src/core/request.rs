@@ -409,6 +409,224 @@ pub fn parse_responses_body(
     Ok((model, messages, params))
 }
 
+// ---- Anthropic Messages ---------------------------------------------------
+
+/// API version the Anthropic protocol pins (`anthropic-version` header).
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// `max_tokens` default when the doc leaves it unset — the Messages API
+/// rejects the request without one.
+pub const ANTHROPIC_MAX_TOKENS_DEFAULT: u64 = 4096;
+
+/// Anthropic Messages request body. System messages lift into the top-level
+/// `system` param (the API rejects a system role inside `messages`);
+/// `max_tokens` is required and defaults; `stop` maps onto `stop_sequences`.
+/// Usage rides the message events — no `stream_options` opt-in exists.
+pub fn anthropic_body(model: &str, messages: &[DraftMessage], params: &GenParams) -> Value {
+    let system = messages
+        .iter()
+        .filter(|m| m.role == Role::System)
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut body = json!({
+        "model": model,
+        "messages": messages
+            .iter()
+            .filter(|m| m.role != Role::System)
+            .map(|m| json!({ "role": m.role.as_str(), "content": m.content }))
+            .collect::<Vec<_>>(),
+        "max_tokens": params.max_tokens.unwrap_or(ANTHROPIC_MAX_TOKENS_DEFAULT),
+        "stream": params.stream,
+    });
+    if !system.is_empty() {
+        body["system"] = json!(system);
+    }
+    if let Some(v) = params.temperature {
+        body["temperature"] = json!(v);
+    }
+    if let Some(v) = params.top_p {
+        body["top_p"] = json!(v);
+    }
+    if !params.stop.is_empty() {
+        body["stop_sequences"] = json!(params.stop);
+    }
+    body
+}
+
+/// Assemble the full Anthropic Messages request from a request doc's parts.
+pub fn anthropic_request(
+    host: &str,
+    auth_kind: AuthHeaderKind,
+    auth: &str,
+    custom: &[super::library::HeaderRow],
+    model: &str,
+    messages: &[DraftMessage],
+    params: &GenParams,
+) -> BuiltRequest {
+    BuiltRequest {
+        url: anthropic_url(host),
+        headers: anthropic_headers(auth_kind, auth, custom),
+        body: serde_json::to_string(&anthropic_body(model, messages, params)).unwrap_or_default(),
+    }
+}
+
+/// POST URL for Anthropic Messages from a base host (same shape rules as chat).
+pub fn anthropic_url(host: &str) -> String {
+    let host = host.trim();
+    if host.ends_with("/messages") {
+        return host.to_string();
+    }
+    let base = host.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    }
+}
+
+/// Headers for Anthropic Messages: the standard set plus the required
+/// `anthropic-version` (a custom row with that name overrides it). The API
+/// accepts the key under `x-api-key` or `Authorization: Bearer` — the doc's
+/// header choice stands.
+pub fn anthropic_headers(
+    auth_kind: AuthHeaderKind,
+    auth: &str,
+    custom: &[super::library::HeaderRow],
+) -> Vec<(String, String)> {
+    let mut headers = request_headers(auth_kind, auth, custom);
+    if !headers
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("anthropic-version"))
+    {
+        headers.push(("anthropic-version".into(), ANTHROPIC_VERSION.into()));
+    }
+    headers
+}
+
+/// Parse an Anthropic body back into draft data (Raw JSON → form). The
+/// top-level `system` (and any system-role messages) becomes the leading
+/// system message; content block arrays join their text blocks.
+pub fn parse_anthropic_body(
+    body: &Value,
+) -> Result<(String, Vec<DraftMessage>, GenParams), String> {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "model: expected string".to_string())?
+        .to_string();
+    let mut messages = Vec::new();
+    // `system` is a string or an array of `{type:"text", text}` blocks.
+    let system = match body.get("system") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Array(blocks)) => Some(
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        ),
+        _ => return Err("system: expected string or array".to_string()),
+    };
+    if let Some(system) = system.filter(|s| !s.is_empty()) {
+        messages.push(DraftMessage {
+            role: Role::System,
+            content: system,
+        });
+    }
+    let raw_messages = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "messages: expected array".to_string())?;
+    for (i, message) in raw_messages.iter().enumerate() {
+        let content = message_text(message)
+            .ok_or_else(|| format!("messages[{i}].content: expected string or array"))?;
+        match message.get("role").and_then(Value::as_str) {
+            // The API only allows user/assistant here; a stray system message
+            // folds into the leading system message.
+            Some("system") => {
+                if let Some(first) = messages.first_mut()
+                    && first.role == Role::System
+                {
+                    first.content.push_str("\n\n");
+                    first.content.push_str(&content);
+                } else {
+                    messages.insert(
+                        0,
+                        DraftMessage {
+                            role: Role::System,
+                            content,
+                        },
+                    );
+                }
+            }
+            Some("user") => messages.push(DraftMessage {
+                role: Role::User,
+                content,
+            }),
+            Some("assistant") => messages.push(DraftMessage {
+                role: Role::Assistant,
+                content,
+            }),
+            _ => return Err(format!("messages[{i}].role: expected user|assistant")),
+        }
+    }
+    let mut params = GenParams::default();
+    if let Some(v) = body.get("stream") {
+        params.stream = v
+            .as_bool()
+            .ok_or_else(|| "stream: expected bool".to_string())?;
+    }
+    if let Some(v) = body.get("temperature") {
+        params.temperature = Some(
+            v.as_f64()
+                .ok_or_else(|| "temperature: expected number".to_string())?,
+        );
+    }
+    if let Some(v) = body.get("top_p") {
+        params.top_p = Some(
+            v.as_f64()
+                .ok_or_else(|| "top_p: expected number".to_string())?,
+        );
+    }
+    params.max_tokens = Some(
+        body.get("max_tokens")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "max_tokens: expected integer".to_string())?,
+    );
+    if let Some(v) = body.get("stop_sequences") {
+        params.stop = v
+            .as_array()
+            .ok_or_else(|| "stop_sequences: expected array".to_string())?
+            .iter()
+            .map(|s| {
+                s.as_str()
+                    .map(String::from)
+                    .ok_or_else(|| "stop_sequences: expected strings".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+    Ok((model, messages, params))
+}
+
+/// Message content as one string: a bare string, or an array of content
+/// blocks with the text blocks joined (tool_use/tool_result blocks carry no
+/// `text` and are skipped — tool editing is a later V1.1 item).
+fn message_text(message: &Value) -> Option<String> {
+    match message.get("content")? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(blocks) => Some(
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    }
+}
+
 // ---- protocol dispatch ----------------------------------------------------
 
 use super::protocol::ProtocolKind;
@@ -423,6 +641,7 @@ pub fn build_body(
     match kind {
         ProtocolKind::ChatCompletions => chat_completions_body(model, messages, params),
         ProtocolKind::Responses => responses_body(model, messages, params),
+        ProtocolKind::Anthropic => anthropic_body(model, messages, params),
     }
 }
 
@@ -447,6 +666,27 @@ pub fn build_request(doc: &super::library::RequestDoc) -> BuiltRequest {
             &doc.messages,
             &doc.params,
         ),
+        ProtocolKind::Anthropic => anthropic_request(
+            &doc.host,
+            doc.auth_header,
+            &doc.auth,
+            &doc.headers,
+            &doc.model,
+            &doc.messages,
+            &doc.params,
+        ),
+    }
+}
+
+/// Headers for the doc's protocol — what Send posts and what the models
+/// fetch carries (auth + content type + custom, plus `anthropic-version`
+/// when that protocol is selected).
+pub fn doc_headers(doc: &super::library::RequestDoc) -> Vec<(String, String)> {
+    match doc.protocol {
+        ProtocolKind::ChatCompletions | ProtocolKind::Responses => {
+            request_headers(doc.auth_header, &doc.auth, &doc.headers)
+        }
+        ProtocolKind::Anthropic => anthropic_headers(doc.auth_header, &doc.auth, &doc.headers),
     }
 }
 
@@ -493,6 +733,7 @@ pub fn build_url(kind: ProtocolKind, host: &str) -> String {
     match kind {
         ProtocolKind::ChatCompletions => chat_completions_url(host),
         ProtocolKind::Responses => responses_url(host),
+        ProtocolKind::Anthropic => anthropic_url(host),
     }
 }
 
@@ -504,6 +745,7 @@ pub fn parse_body(
     match kind {
         ProtocolKind::ChatCompletions => parse_chat_completions_body(body),
         ProtocolKind::Responses => parse_responses_body(body),
+        ProtocolKind::Anthropic => parse_anthropic_body(body),
     }
 }
 

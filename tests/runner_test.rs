@@ -13,6 +13,7 @@ use async_channel::{Receiver, unbounded};
 use sseva::core::error::RunError;
 use sseva::core::protocol::StreamItem;
 use sseva::core::protocol::chat::ChatCompletions;
+use sseva::core::protocol::messages::Anthropic;
 use sseva::core::protocol::responses::Responses;
 use sseva::core::request::BuiltRequest;
 use sseva::core::runner::{RunnerEvent, fetch_models, spawn_run};
@@ -285,6 +286,106 @@ fn responses_stream_end_to_end() {
             completion_tokens: Some(57),
         })
     )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RunnerEvent::Sse { items, .. } if items.contains(&StreamItem::Done)
+    )));
+}
+
+#[test]
+fn anthropic_stream_end_to_end() {
+    let (port, server) = serve_once_inspecting(|stream, request_head| {
+        // The anthropic request carries the version header + key on the wire.
+        assert!(
+            request_head.starts_with("POST /v1/messages"),
+            "got head: {request_head}"
+        );
+        assert!(
+            request_head.contains("anthropic-version: 2023-06-01"),
+            "got head: {request_head}"
+        );
+        assert!(
+            request_head.contains("x-api-key: sk-ant-x"),
+            "got head: {request_head}"
+        );
+        sse_head(stream);
+        write_chunk(
+            stream,
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mock\",\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n",
+        );
+        write_chunk(stream, "event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        write_chunk(
+            stream,
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Salut \"}}\n\n",
+        );
+        write_chunk(
+            stream,
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"monde\"}}\n\n",
+        );
+        write_chunk(
+            stream,
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":57}}\n\n",
+        );
+        write_chunk(
+            stream,
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        end_chunks(stream);
+    });
+
+    // Built through the real request assembly so the wire asserts above cover
+    // the header chain Send uses.
+    let request = sseva::core::request::anthropic_request(
+        &format!("http://127.0.0.1:{port}"),
+        sseva::core::request::AuthHeaderKind::XApiKey,
+        "sk-ant-x",
+        &[],
+        "claude-sonnet-4-5",
+        &[sseva::core::request::DraftMessage {
+            role: sseva::core::request::Role::User,
+            content: "hi".into(),
+        }],
+        &sseva::core::request::GenParams::default(),
+    );
+    let (tx, rx) = unbounded();
+    let handle = spawn_run(
+        request,
+        Box::new(Anthropic::default()),
+        true,
+        Arc::new(AtomicBool::new(false)),
+        tx,
+    );
+    let events = recv_until_done(&rx);
+    handle.join().unwrap();
+    server.join().unwrap();
+
+    let deltas: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunnerEvent::Sse { items, .. } => items.iter().find_map(|i| match i {
+                StreamItem::Delta(t) => Some(t.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, ["Salut ", "monde"]);
+    // message_start reports the input side; message_delta completes the pair.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RunnerEvent::Sse { items, .. } if items.contains(&StreamItem::Usage {
+            prompt_tokens: Some(25),
+            completion_tokens: None,
+        })
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RunnerEvent::Sse { items, .. } if items.contains(&StreamItem::Usage {
+            prompt_tokens: Some(25),
+            completion_tokens: Some(57),
+        })
+    )));
+    // message_stop (not [DONE]) is the terminal marker.
     assert!(events.iter().any(|e| matches!(
         e,
         RunnerEvent::Sse { items, .. } if items.contains(&StreamItem::Done)

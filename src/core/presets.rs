@@ -12,6 +12,10 @@ pub const HOST_PRESETS: &[HostPreset] = &[
         host: "https://api.openai.com",
     },
     HostPreset {
+        name: "Anthropic",
+        host: "https://api.anthropic.com",
+    },
+    HostPreset {
         name: "DeepSeek",
         host: "https://api.deepseek.com",
     },
