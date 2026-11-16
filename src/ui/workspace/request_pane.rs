@@ -613,7 +613,7 @@ impl Workspace {
                 h_flex()
                     .items_center()
                     .gap_1()
-                    .w(px(260.))
+                    .w(px(360.))
                     .h_8()
                     .px_2()
                     .rounded(px(6.))
@@ -843,9 +843,12 @@ impl Workspace {
 
         let mut list = v_flex().flex_1().min_h_0().overflow_y_scrollbar().py_2();
 
-        // Auth row: the key dropdown picks the header (Authorization = Bearer
-        // scheme, the others send the key as-is); value stays masked with the
-        // eye toggle. An empty key sends no auth header at all.
+        // Auth row: the header-name dropdown (caret on the right, like a
+        // combobox) picks the header — Authorization applies the Bearer
+        // scheme automatically, the others send the key as-is. The key
+        // composite shows that scheme as a muted "Bearer" prefix (don't type
+        // it yourself) with the eye toggle inside. An empty key sends no auth
+        // header at all.
         list =
             list.child(
                 h_flex()
@@ -862,8 +865,9 @@ impl Workspace {
                         Button::new("auth-header-kind")
                             .outline()
                             .w(px(180.))
+                            .flex_shrink_0()
                             .label(auth_kind.as_str())
-                            .icon(IconName::ChevronDown)
+                            .dropdown_caret(true)
                             .dropdown_menu({
                                 let weak = weak.clone();
                                 move |menu, _, _| {
@@ -915,19 +919,48 @@ impl Workspace {
                                 }
                             }),
                     )
-                    .child(Input::new(&self.auth_input).flex_1().min_w_0())
                     .child(
-                        Button::new("auth-visibility")
-                            .ghost()
-                            .xsmall()
-                            .icon(if self.auth_visible {
-                                IconName::Eye
-                            } else {
-                                IconName::EyeOff
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .h_8()
+                            .px_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().background)
+                            .when(auth_kind == AuthHeaderKind::Authorization, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Bearer"),
+                                )
                             })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_auth_visible(window, cx);
-                            })),
+                            .child(
+                                Input::new(&self.auth_input)
+                                    .appearance(false)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full(),
+                            )
+                            .child(
+                                Button::new("auth-visibility")
+                                    .ghost()
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .icon(if self.auth_visible {
+                                        IconName::Eye
+                                    } else {
+                                        IconName::EyeOff
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_auth_visible(window, cx);
+                                    })),
+                            ),
                     ),
             );
 
