@@ -13,7 +13,7 @@ use std::time::Instant;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, TitleBar,
+    ActiveTheme as _, Icon, Placement, Sizable as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{EditorState, Input, InputEvent, InputState, TextareaState},
@@ -124,6 +124,8 @@ fn timeline_text(event_name: Option<&str>, delta: Option<&str>, data: &str, done
 pub struct Workspace {
     pub(crate) request_tab: usize,
     pub(crate) response_tab: usize,
+    /// Sidebar section shown behind the icon tab strip (0 requests, 1 history).
+    pub(crate) sidebar_tab: usize,
     /// Stream view renders markdown (TextView) vs plain text.
     pub(crate) stream_markdown: bool,
     pub(crate) dark: bool,
@@ -265,6 +267,7 @@ impl Workspace {
         let mut this = Self {
             request_tab: 0,
             response_tab: 0,
+            sidebar_tab: 0,
             stream_markdown: true,
             dark: cx.theme().mode.is_dark(),
             settings,
@@ -1045,14 +1048,37 @@ impl Workspace {
             }))
     }
 
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut sidebar = v_flex()
+    /// One square icon tab of the sidebar strip; the tooltip carries the name.
+    fn sidebar_tab_button(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        tip: &'static str,
+        tab: usize,
+        cx: &Context<Self>,
+    ) -> Button {
+        let active = self.sidebar_tab == tab;
+        Button::new(id)
+            .w(px(44.))
+            .h(px(44.))
+            .icon(icon)
+            .tooltip(tip)
+            .tooltip_placement(Placement::Right)
+            .when(active, |button| button.secondary())
+            .when(!active, |button| button.ghost())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.sidebar_tab = tab;
+                cx.notify();
+            }))
+    }
+
+    /// Requests library section: folders + their docs.
+    fn render_requests_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut section = v_flex()
+            .flex_1()
+            .min_w_0()
             .h_full()
-            .w_full()
             .min_h_0()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().sidebar_border)
             .overflow_y_scrollbar()
             .child(
                 h_flex()
@@ -1065,7 +1091,7 @@ impl Workspace {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Requests"),
+                            .child("REQUESTS"),
                     )
                     .child(
                         Button::new("new-folder")
@@ -1077,40 +1103,82 @@ impl Workspace {
                             })),
                     ),
             );
-
         let folders = self.library.folders.clone();
         for folder in &folders {
-            sidebar = sidebar.child(self.sidebar_folder_row(folder, cx));
+            section = section.child(self.sidebar_folder_row(folder, cx));
             if self.expanded.contains(&folder.id) {
                 for doc in &folder.requests {
-                    sidebar = sidebar.child(self.sidebar_doc_row(&folder.id, doc, cx));
+                    section = section.child(self.sidebar_doc_row(&folder.id, doc, cx));
                 }
             }
         }
+        section
+    }
 
-        // History section below the library (runs, newest first).
-        let entries = self.history.entries.clone();
-        sidebar = sidebar
+    /// History section: past runs, newest first.
+    fn render_history_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut section = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .overflow_y_scrollbar()
             .child(
-                div()
-                    .mx_3()
-                    .mt_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border),
-            )
-            .child(
-                div()
+                h_flex()
+                    .items_center()
+                    .justify_between()
                     .px_3()
-                    .pt_2()
+                    .pt_4()
                     .pb_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("History"),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("HISTORY"),
+                    ),
             );
+        let entries = self.history.entries.clone();
         for entry in &entries {
-            sidebar = sidebar.child(self.sidebar_history_row(entry, cx));
+            section = section.child(self.sidebar_history_row(entry, cx));
         }
-        sidebar
+        section
+    }
+
+    /// Sidebar: square icon tabs on the left edge (hover for the tooltip);
+    /// the selected tab's section fills the rest.
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let strip = v_flex()
+            .w(px(60.))
+            .flex_shrink_0()
+            .h_full()
+            .items_center()
+            .pt_2()
+            .gap_1()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(self.sidebar_tab_button(
+                "sidebar-requests",
+                IconName::Library,
+                "Requests",
+                0,
+                cx,
+            ))
+            .child(self.sidebar_tab_button("sidebar-history", IconName::Clock, "History", 1, cx));
+        let content = if self.sidebar_tab == 0 {
+            self.render_requests_section(cx).into_any_element()
+        } else {
+            self.render_history_section(cx).into_any_element()
+        };
+        h_flex()
+            .h_full()
+            .min_h_0()
+            .w_full()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .child(strip)
+            .child(content)
     }
 
     // ---- response pane lives in response_pane.rs --------------------------
