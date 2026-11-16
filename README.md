@@ -7,9 +7,10 @@ timeline, tokens/s, and usage.
 
 ## Features
 
-- **Two wire protocols**: OpenAI Chat Completions and OpenAI Responses, per
-  request. Any OpenAI-compatible host works (OpenAI, DeepSeek, GLM, Kimi,
-  Ollama, local mocks) — hosts are protocol-agnostic.
+- **Two wire protocols**: OpenAI Chat Completions and OpenAI Responses —
+  picked per request as the URL path (`/v1/chat/completions` or
+  `/v1/responses`) spliced after the host. Any OpenAI-compatible host works
+  (OpenAI, DeepSeek, GLM, Kimi, Ollama, local mocks).
 - **Request builder**: messages (system/user/assistant), params, custom
   headers — or edit the raw JSON directly and parse it back into the form.
 - **Four response views**:
@@ -58,7 +59,7 @@ python3 -I scripts/mock_sse.py --port 8787 --api responses --delay-ms 120       
 ```
 
 Then in sseva: create a request, set the host to the `localhost:8787` preset,
-pick the matching protocol, and Send.
+pick the matching path (`/v1/chat/completions` or `/v1/responses`), and Send.
 
 ## Data on disk
 

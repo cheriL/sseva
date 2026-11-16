@@ -202,7 +202,7 @@ impl Workspace {
         });
 
         // Write-through: connection-row edits land in the selected doc + library.json.
-        for input in [&host_input, &model_input, &auth_input] {
+        for input in [&host_input, &auth_input] {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) && this.apply_conn_edits(cx) {
                     this.library.save();
@@ -211,8 +211,9 @@ impl Workspace {
             .detach();
         }
 
-        // Params form inputs (validate → inline error styling; unparseable text
-        // never lands in the doc). Write-through like the connection row.
+        // Params form inputs incl. model (validate → inline error styling;
+        // unparseable text never lands in the doc). Write-through like the
+        // connection row.
         let temperature_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("default")
@@ -230,6 +231,7 @@ impl Workspace {
         });
         let stop_input = cx.new(|cx| InputState::new(window, cx).placeholder("a, b"));
         for input in [
+            &model_input,
             &temperature_input,
             &top_p_input,
             &max_tokens_input,
@@ -308,13 +310,11 @@ impl Workspace {
             return false;
         };
         let host = self.host_input.read(cx).value().to_string();
-        let model = self.model_input.read(cx).value().to_string();
         let auth = self.auth_input.read(cx).value().to_string();
         let Some(doc) = self.library.doc_mut(&fid, &did) else {
             return false;
         };
         doc.host = host;
-        doc.model = model;
         doc.auth = auth;
         true
     }

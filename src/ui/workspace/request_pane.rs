@@ -244,9 +244,11 @@ impl Workspace {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
+        let model = self.model_input.read(cx).value().to_string();
         let Some(doc) = self.library.doc_mut(&fid, &did) else {
             return false;
         };
+        doc.model = model;
         doc.params.temperature = temperature;
         doc.params.top_p = top_p;
         doc.params.max_tokens = max_tokens;
@@ -494,8 +496,9 @@ impl Workspace {
             .child(Icon::new(icon).text_color(cx.theme().muted_foreground))
     }
 
-    /// Connection row: protocol selector + host combobox (free input + chevron
-    /// menu of built-in vendor presets).
+    /// Connection row: one URL bar — host input with the request path
+    /// dropdown spliced after it (the path picks the wire protocol) and a
+    /// globe menu of built-in vendor host presets — plus auth and Send.
     fn render_connection_row(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
         let border = cx.theme().border;
@@ -510,42 +513,6 @@ impl Workspace {
             .py_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                Button::new("protocol-select")
-                    .outline()
-                    .label(protocol.label())
-                    .icon(IconName::ChevronDown)
-                    .dropdown_menu({
-                        // Own clone; the host-presets menu below keeps `weak`.
-                        let weak = weak.clone();
-                        move |menu, _, _| {
-                            let weak_chat = weak.clone();
-                            let weak_responses = weak.clone();
-                            menu.item(PopupMenuItem::new("Chat Completions").on_click(
-                                move |_, window, cx| {
-                                    if let Some(this) = weak_chat.upgrade() {
-                                        this.update(cx, |this, cx| {
-                                            this.set_protocol(
-                                                ProtocolKind::ChatCompletions,
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }
-                                },
-                            ))
-                            .item(
-                                PopupMenuItem::new("Responses").on_click(move |_, window, cx| {
-                                    if let Some(this) = weak_responses.upgrade() {
-                                        this.update(cx, |this, cx| {
-                                            this.set_protocol(ProtocolKind::Responses, window, cx);
-                                        });
-                                    }
-                                }),
-                            )
-                        }
-                    }),
-            )
             .child(
                 h_flex()
                     .items_center()
@@ -566,10 +533,54 @@ impl Workspace {
                             .h_full(),
                     )
                     .child(
+                        Button::new("path-select")
+                            .ghost()
+                            .xsmall()
+                            .flex_shrink_0()
+                            .label(protocol.path())
+                            .icon(IconName::ChevronDown)
+                            .dropdown_menu({
+                                // Own clone; the host-presets menu below keeps `weak`.
+                                let weak = weak.clone();
+                                move |menu, _, _| {
+                                    let weak_chat = weak.clone();
+                                    let weak_responses = weak.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(ProtocolKind::ChatCompletions.path())
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(this) = weak_chat.upgrade() {
+                                                    this.update(cx, |this, cx| {
+                                                        this.set_protocol(
+                                                            ProtocolKind::ChatCompletions,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(ProtocolKind::Responses.path())
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(this) = weak_responses.upgrade() {
+                                                    this.update(cx, |this, cx| {
+                                                        this.set_protocol(
+                                                            ProtocolKind::Responses,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                }
+                            }),
+                    )
+                    .child(
                         Button::new("host-presets")
                             .ghost()
                             .xsmall()
-                            .icon(IconName::ChevronDown)
+                            .icon(IconName::Globe)
                             .dropdown_menu(move |menu, _, _| {
                                 let mut menu = menu;
                                 for preset in presets::HOST_PRESETS {
@@ -594,7 +605,6 @@ impl Workspace {
                             }),
                     ),
             )
-            .child(Input::new(&self.model_input).w(px(150.)))
             // API key: masked by default, eye toggles reveal.
             .child(
                 h_flex()
@@ -757,6 +767,10 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scrollbar()
             .py_2()
+            .child(
+                self.param_row("model", cx)
+                    .child(Input::new(&self.model_input).w(px(220.))),
+            )
             .child(
                 self.param_row("temperature", cx)
                     .child(Input::new(&self.temperature_input).w(px(120.))),

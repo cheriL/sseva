@@ -45,11 +45,23 @@ pub enum ProtocolKind {
 }
 
 impl ProtocolKind {
-    /// Short label for the connection-row control.
-    pub fn label(self) -> &'static str {
+    /// URL path this protocol posts to (the connection-row path dropdown —
+    /// the path IS the protocol selector in the UI).
+    pub fn path(self) -> &'static str {
         match self {
-            ProtocolKind::ChatCompletions => "chat",
-            ProtocolKind::Responses => "responses",
+            ProtocolKind::ChatCompletions => "/v1/chat/completions",
+            ProtocolKind::Responses => "/v1/responses",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_returns_the_post_url() {
+        assert_eq!(ProtocolKind::ChatCompletions.path(), "/v1/chat/completions");
+        assert_eq!(ProtocolKind::Responses.path(), "/v1/responses");
     }
 }
