@@ -1,6 +1,6 @@
 # sseva Roadmap
 
-> **Status**: V1 shipped; post-V1 UX fixes in flight (URL-bar connection row + model fetch; sidebar icon tabs; auth row moved into Headers)
+> **Status**: V1 shipped; post-V1 UX fixes in flight (URL-bar connection row + model fetch; sidebar icon tabs; auth row moved into Headers; toast notifications)
 > **Next**: V1.1 (Anthropic Messages, tool-call views)
 >
 > Working rules: check items off as they land (hard DoD); scope changes get recorded in the Change log with a date. See AGENTS.md for design constraints and architecture.
@@ -69,6 +69,7 @@
 - Collection sharing / import-export
 
 ## Change log
+- 2026-11-16: Post-V1 UX fix (user request): toast notifications for request interactions — `main.rs` wraps the Workspace in kit `component::Root` (mounts the notification layer; required for `window.push_notification`). Fetch-models reports success (`fetched N models`) or failure as themed toasts (`Notification::{success,error}`, 5 s auto-hide with hover pause, one replace-slot per kind via `.id::<T>()`); errors no longer render inside the model dropdown (`model_fetch_error` field removed). Send/⌘R/re-run failures toast `RunError::summary()` from all three failure branches (mid-stream provider error, HTTP, transport); successful sends and user Stop stay silent — the response pane is the feedback. Async pushes go through `cx.spawn_in(window, …)` + `AsyncWindowContext::update`.
 - 2026-11-16: Post-V1 UX fix (user review): auth moved into the Headers tab as a built-in row — header-name dropdown via new `AuthHeaderKind` (Authorization = Bearer scheme, default · `x-api-key` · `api-key`; a custom row with the same name still overrides; empty key sends nothing), masked key + eye stay; the connection row drops the auth field and gains the model field after the URL bar: free input + ↻ fetch (`GET {host}/v1/models` via `runner::fetch_models` on the background executor, `models_url`/`parse_models_body` in request.rs) + dropdown of fetched models (fetch errors surface as a no-op menu row). Model removed from Params again. `build_request` now takes `&RequestDoc`; history re-run resolves auth value AND kind live.
 - 2026-11-16: Post-V1 UX fix (user review): sidebar Requests/History split into switched sections behind a vertical strip of square icon-only tabs (hover tooltip via `Button::tooltip` + `tooltip_placement(Right)`; `Library` / `Clock` icons — the set has no plain history icon; `sidebar_tab` is session-only). The stacked History section below the library is gone.
 - 2026-11-16: Post-V1 UX fix (user review): the standalone protocol dropdown is gone — the connection row is one URL bar (host input + path dropdown spliced after it, `/v1/chat/completions` · `/v1/responses` via `ProtocolKind::path()`; the path picks the wire protocol; host presets moved behind a globe icon). Model moved from the connection row into the Params tab (first row; still a doc field, no library.json migration).

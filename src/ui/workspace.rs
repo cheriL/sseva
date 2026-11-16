@@ -13,10 +13,11 @@ use std::time::Instant;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Placement, Sizable as _, TitleBar,
+    ActiveTheme as _, Icon, Placement, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{EditorState, Input, InputEvent, InputState, TextareaState},
+    notification::Notification,
     resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
     v_flex,
@@ -36,6 +37,11 @@ use sseva::core::settings::{Settings, ThemeChoice};
 
 // ⌘R / ctrl-R: send the selected request again.
 gpui_kit::actions!(sseva, [SendRequest]);
+
+// Toast identity slots: re-pushing with the same id replaces the previous
+// toast instead of stacking (repeated fetches / failures keep one slot each).
+struct ModelFetchNotice;
+struct RunFailureNotice;
 
 /// Inline rename target in the sidebar (folder row or a doc inside it).
 pub(crate) struct RenameState {
@@ -99,6 +105,26 @@ fn push_capped(buffer: &mut String, addition: &str, cap: usize) {
     }
 }
 
+/// One-line toast text, capped at ~160 chars.
+fn brief(text: &str) -> String {
+    if text.chars().count() > 160 {
+        let mut brief: String = text.chars().take(160).collect();
+        brief.push('…');
+        brief
+    } else {
+        text.to_string()
+    }
+}
+
+/// Run-failure toast — the latest failure replaces the previous one. Done and
+/// cancelled runs stay silent: the response pane already shows the outcome.
+fn notify_run_failure(window: &mut Window, error: &RunError, cx: &mut Context<Workspace>) {
+    window.push_notification(
+        Notification::error(brief(&error.summary())).id::<RunFailureNotice>(),
+        cx,
+    );
+}
+
 /// Timeline row summary, ~160 chars. Typed events (Responses) lead with the
 /// event name; untyped payloads (Chat Completions) show the data line.
 fn timeline_text(event_name: Option<&str>, delta: Option<&str>, data: &str, done: bool) -> String {
@@ -155,8 +181,6 @@ pub struct Workspace {
     pub(crate) copied_curl: bool,
     /// Models from the last /v1/models fetch (connection-row model dropdown).
     pub(crate) model_options: Vec<String>,
-    /// Last fetch-models error (shown in the dropdown while set).
-    pub(crate) model_fetch_error: Option<String>,
     /// Current/last run (Send starts one; Stop cancels).
     pub(crate) run: Option<RunState>,
     /// Run history (history.jsonl, newest first).
@@ -292,7 +316,6 @@ impl Workspace {
             raw_json_error: None,
             copied_curl: false,
             model_options: Vec::new(),
-            model_fetch_error: None,
             run: None,
             history: HistoryStore::load(),
             selected_history: None,
@@ -392,30 +415,37 @@ impl Workspace {
     }
 
     /// Fetch the model list (GET {host}/v1/models) on a background thread;
-    /// the dropdown offers the result.
-    pub(crate) fn fetch_models(&mut self, cx: &mut Context<Self>) {
+    /// the dropdown offers the result, the toast reports the outcome.
+    pub(crate) fn fetch_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.selected_doc().cloned() else {
             return;
         };
         let url = models_url(&doc.host);
         let headers = request_headers(doc.auth_header, &doc.auth, &doc.headers);
-        self.model_fetch_error = None;
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { runner::fetch_models(&url, &headers) })
                 .await;
+            let note = match &result {
+                Ok(models) if models.len() == 1 => Notification::success("fetched 1 model"),
+                Ok(models) if !models.is_empty() => {
+                    Notification::success(format!("fetched {} models", models.len()))
+                }
+                Ok(_) => Notification::error("no models found in response"),
+                Err(error) => Notification::error(brief(error)),
+            }
+            .id::<ModelFetchNotice>();
             this.update(cx, |this, cx| {
                 match result {
                     Ok(models) => this.model_options = models,
-                    Err(error) => {
-                        this.model_options.clear();
-                        this.model_fetch_error = Some(error);
-                    }
+                    Err(_) => this.model_options.clear(),
                 }
                 cx.notify();
             })
             .ok();
+            cx.update(|window, cx| window.push_notification(note, cx))
+                .ok();
         })
         .detach();
     }
@@ -589,19 +619,24 @@ impl Workspace {
         )
     }
 
-    pub(crate) fn send_request(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn send_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_streaming() {
             return;
         }
         let Some(doc) = self.selected_doc().cloned() else {
             return;
         };
-        self.start_run(doc, cx);
+        self.start_run(doc, window, cx);
     }
 
     /// Re-run a history entry: the stored snapshot as sent, with the API key
     /// resolved live from the library (history never stores it).
-    pub(crate) fn rerun_history(&mut self, entry_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn rerun_history(
+        &mut self,
+        entry_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_streaming() {
             return;
         }
@@ -623,12 +658,12 @@ impl Workspace {
             messages: entry.messages,
             headers: entry.headers,
         };
-        self.start_run(doc, cx);
+        self.start_run(doc, window, cx);
     }
 
     /// One send path for Send / ⌘R / history re-run. `doc` is the exact
     /// snapshot to run (kept on the RunState for the history entry).
-    fn start_run(&mut self, doc: RequestDoc, cx: &mut Context<Self>) {
+    fn start_run(&mut self, doc: RequestDoc, window: &mut Window, cx: &mut Context<Self>) {
         let request = build_request(&doc);
         let protocol: Box<dyn Protocol> = match doc.protocol {
             ProtocolKind::ChatCompletions => Box::new(ChatCompletions),
@@ -637,12 +672,15 @@ impl Workspace {
         let (tx, rx) = async_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
         spawn_run(request, protocol, doc.params.stream, cancel.clone(), tx);
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = rx.recv().await {
-                if this
-                    .update(cx, |this, cx| this.apply_runner_event(event, cx))
-                    .is_err()
-                {
+                let alive = cx
+                    .update(|window, cx| {
+                        this.update(cx, |this, cx| this.apply_runner_event(event, window, cx))
+                            .is_ok()
+                    })
+                    .unwrap_or(false);
+                if !alive {
                     break;
                 }
             }
@@ -725,7 +763,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn apply_runner_event(&mut self, event: RunnerEvent, cx: &mut Context<Self>) {
+    fn apply_runner_event(
+        &mut self,
+        event: RunnerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(run) = self.run.as_mut() else {
             return;
         };
@@ -781,11 +824,13 @@ impl Workspace {
                         }),
                         StreamItem::Done => {}
                         StreamItem::Failed(message) => {
+                            let error = RunError::Transport(message);
                             run.status = RunStatus::Failed;
-                            run.error = Some(RunError::Transport(message));
+                            run.error = Some(error.clone());
                             run.cancel.store(true, Ordering::Relaxed);
                             run.task = None;
                             run.metrics.finish(elapsed_ms);
+                            notify_run_failure(window, &error, cx);
                         }
                         StreamItem::Ignored => {}
                     }
@@ -816,16 +861,19 @@ impl Workspace {
                 run.response_status = Some(status);
                 run.raw.push_str(&format!("HTTP {status}\n\n"));
                 push_capped(&mut run.raw, &body, RAW_CAP);
+                let error = RunError::Http { status, body };
                 run.status = RunStatus::Failed;
-                run.error = Some(RunError::Http { status, body });
+                run.error = Some(error.clone());
                 run.metrics.finish(run.started.elapsed().as_millis() as u64);
                 run.task = None;
+                notify_run_failure(window, &error, cx);
             }
             RunnerEvent::Failed(error) => {
                 run.status = RunStatus::Failed;
-                run.error = Some(error);
+                run.error = Some(error.clone());
                 run.metrics.finish(run.started.elapsed().as_millis() as u64);
                 run.task = None;
+                notify_run_failure(window, &error, cx);
             }
         }
         self.record_history(cx);

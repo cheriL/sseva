@@ -1,7 +1,7 @@
 mod ui;
 
 use gpui_kit::assets;
-use gpui_kit::component::TitleBar;
+use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::{
     AppContext, Bounds, KeyBinding, WindowBounds, WindowOptions, application, init, open_window,
     px, size,
@@ -27,7 +27,10 @@ fn main() {
 
         open_window(options, cx, |window, cx| {
             ui::theme::apply_choice(settings.theme, Some(window), cx);
-            cx.new(|cx| ui::Workspace::new(settings, window, cx))
+            let workspace = cx.new(|cx| ui::Workspace::new(settings, window, cx));
+            // Root mounts the kit overlay layers (notifications, dialogs);
+            // without it window.push_notification panics.
+            cx.new(|cx| Root::new(workspace, window, cx))
         })
         .expect("failed to open window");
     });

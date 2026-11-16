@@ -142,8 +142,8 @@ impl Workspace {
                         .xsmall()
                         .icon(IconName::RotateCcw)
                         .disabled(!can_rerun)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.rerun_history(&id, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.rerun_history(&id, window, cx);
                         })),
                 )
                 .child(

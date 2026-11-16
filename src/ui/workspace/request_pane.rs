@@ -633,8 +633,8 @@ impl Workspace {
                             .xsmall()
                             .flex_shrink_0()
                             .icon(IconName::RefreshCw)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.fetch_models(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.fetch_models(window, cx);
                             })),
                     )
                     .child(
@@ -646,20 +646,13 @@ impl Workspace {
                             .dropdown_menu({
                                 let weak = weak.clone();
                                 let options = self.model_options.clone();
-                                let error = self.model_fetch_error.clone();
                                 move |menu, _, _| {
                                     if options.is_empty() {
-                                        // Informational row only — clicking is a no-op.
-                                        let label = match &error {
-                                            Some(error) => {
-                                                let brief: String =
-                                                    error.chars().take(80).collect();
-                                                SharedString::from(brief)
-                                            }
-                                            None => SharedString::from("no models fetched yet"),
-                                        };
+                                        // Informational row only — clicking is a no-op;
+                                        // fetch errors surface as a toast instead.
                                         return menu.item(
-                                            PopupMenuItem::new(label).on_click(|_, _, _| {}),
+                                            PopupMenuItem::new("no models fetched yet")
+                                                .on_click(|_, _, _| {}),
                                         );
                                     }
                                     let mut menu = menu;

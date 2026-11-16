@@ -17,6 +17,9 @@ timeline, tokens/s, and usage.
   the raw JSON directly and parse it back into the form.
 - **Model list**: fetch `GET {host}/v1/models` and pick the model from a
   dropdown, or type it free-form.
+- **Toasts**: failed interactions (model fetch, send errors) pop a red toast,
+  fetch success a green one. Sends that stream stay quiet — the response pane
+  is the feedback.
 - **Four response views**:
   - **Stream** — the assembled reply, rendered as Markdown with a word
     fade-in effect as chunks arrive (plain-text toggle included).
