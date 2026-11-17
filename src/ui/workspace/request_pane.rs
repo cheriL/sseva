@@ -19,7 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use sseva::core::curl;
-use sseva::core::library::{HeaderRow, RequestDoc};
+use sseva::core::library::{HeaderRow, RequestDoc, ResponseFormat, ToolDef};
 use sseva::core::presets;
 use sseva::core::protocol::ProtocolKind;
 use sseva::core::request::{
@@ -46,6 +46,8 @@ impl Workspace {
         self.refresh_static_inputs(window, cx);
         self.sync_message_rows(window, cx);
         self.sync_header_rows(window, cx);
+        self.sync_tool_rows(window, cx);
+        self.refresh_schema_inputs(window, cx);
         self.regenerate_raw_json(window, cx);
     }
 
@@ -157,6 +159,8 @@ impl Workspace {
                 &doc.model,
                 &doc.messages,
                 &doc.params,
+                &doc.tools,
+                doc.response_format.as_ref(),
             ))
             .unwrap_or_else(|_| "{}".into()),
             None => "{}".to_string(),
@@ -164,6 +168,68 @@ impl Workspace {
         self.raw_json_error = None;
         self.raw_json_editor
             .update(cx, |s, cx| s.set_value(json, window, cx));
+    }
+
+    pub(crate) fn sync_tool_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tools = self
+            .selected_doc()
+            .map(|doc| doc.tools.clone())
+            .unwrap_or_default();
+        self.tool_rows = tools
+            .into_iter()
+            .map(|tool| {
+                let name_input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("name")
+                        .default_value(tool.name)
+                });
+                let description_input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("description")
+                        .default_value(tool.description)
+                });
+                let parameters = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(1, 8)
+                        .placeholder(r#"{ "type": "object", ... }"#)
+                        .default_value(tool.parameters)
+                });
+                for input in [&name_input, &description_input] {
+                    cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.apply_tool_edits(cx);
+                        }
+                    })
+                    .detach();
+                }
+                cx.subscribe(&parameters, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.apply_tool_edits(cx);
+                    }
+                })
+                .detach();
+                super::ToolRow {
+                    name: name_input,
+                    description: description_input,
+                    parameters,
+                }
+            })
+            .collect();
+    }
+
+    /// Schema-tab editors from the doc (selection change, tab entry, toggle).
+    pub(crate) fn refresh_schema_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, schema) = match self
+            .selected_doc()
+            .and_then(|doc| doc.response_format.as_ref())
+        {
+            Some(format) => (format.name.clone(), format.schema.clone()),
+            None => (String::new(), String::new()),
+        };
+        self.schema_name_input
+            .update(cx, |s, cx| s.set_value(name, window, cx));
+        self.schema_editor
+            .update(cx, |s, cx| s.set_value(schema, window, cx));
     }
 
     // ---- write-through from editors ---------------------------------------
@@ -216,6 +282,50 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn apply_tool_edits(&mut self, cx: &Context<Self>) {
+        let Some((fid, did)) = self.selected.clone() else {
+            return;
+        };
+        let rows: Vec<(String, String, String)> = self
+            .tool_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.name.read(cx).value().to_string(),
+                    row.description.read(cx).value().to_string(),
+                    row.parameters.read(cx).value().to_string(),
+                )
+            })
+            .collect();
+        if let Some(doc) = self.library.doc_mut(&fid, &did) {
+            for (tool, (name, description, parameters)) in doc.tools.iter_mut().zip(rows) {
+                tool.name = name;
+                tool.description = description;
+                tool.parameters = parameters;
+            }
+            self.library.save();
+        }
+    }
+
+    /// Schema-tab write-through; lands only while the feature is enabled (the
+    /// tab's switch holds the None/Some state).
+    pub(crate) fn apply_schema_edits(&mut self, cx: &Context<Self>) -> bool {
+        let Some((fid, did)) = self.selected.clone() else {
+            return false;
+        };
+        let name = self.schema_name_input.read(cx).value().to_string();
+        let schema = self.schema_editor.read(cx).value().to_string();
+        let Some(doc) = self.library.doc_mut(&fid, &did) else {
+            return false;
+        };
+        if let Some(format) = doc.response_format.as_mut() {
+            format.name = name;
+            format.schema = schema;
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn apply_params_edits(&mut self, cx: &Context<Self>) -> bool {
         let Some((fid, did)) = self.selected.clone() else {
             return false;
@@ -256,8 +366,8 @@ impl Workspace {
         true
     }
 
-    /// Live raw-JSON → doc. Valid text updates model/messages/params; invalid
-    /// text only surfaces the inline error and leaves the doc untouched.
+    /// Live raw-JSON → doc. Valid text updates the form fields; invalid text
+    /// only surfaces the inline error and leaves the doc untouched.
     pub(crate) fn handle_raw_change(&mut self, cx: &mut Context<Self>) {
         let text = self.raw_json_editor.read(cx).value().to_string();
         // The body schema — and so the parse — follows the doc's protocol.
@@ -269,14 +379,16 @@ impl Workspace {
                     .and_then(|kind| parse_body(kind, &value))
             });
         match parsed {
-            Ok((model, messages, params)) => {
+            Ok(draft) => {
                 self.raw_json_error = None;
                 if let Some((fid, did)) = self.selected.clone()
                     && let Some(doc) = self.library.doc_mut(&fid, &did)
                 {
-                    doc.model = model;
-                    doc.messages = messages;
-                    doc.params = params;
+                    doc.model = draft.model;
+                    doc.messages = draft.messages;
+                    doc.params = draft.params;
+                    doc.tools = draft.tools;
+                    doc.response_format = draft.response_format;
                     self.library.save();
                 }
             }
@@ -407,6 +519,87 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn add_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut added = false;
+        if let Some((fid, did)) = self.selected.clone()
+            && let Some(doc) = self.library.doc_mut(&fid, &did)
+        {
+            doc.tools.push(ToolDef {
+                name: String::new(),
+                description: String::new(),
+                parameters: String::new(),
+                enabled: true,
+            });
+            self.library.save();
+            added = true;
+        }
+        self.sync_tool_rows(window, cx);
+        if added && let Some(last) = self.tool_rows.last() {
+            last.name.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_tool(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((fid, did)) = self.selected.clone()
+            && let Some(doc) = self.library.doc_mut(&fid, &did)
+            && index < doc.tools.len()
+        {
+            doc.tools.remove(index);
+            self.library.save();
+        }
+        self.sync_tool_rows(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_tool_enabled(&mut self, index: usize, enabled: bool, cx: &mut Context<Self>) {
+        if let Some((fid, did)) = self.selected.clone()
+            && let Some(doc) = self.library.doc_mut(&fid, &did)
+            && let Some(tool) = doc.tools.get_mut(index)
+        {
+            tool.enabled = enabled;
+            self.library.save();
+        }
+        cx.notify();
+    }
+
+    /// The Schema tab's switch: Some(ResponseFormat) while on, None while off.
+    pub(crate) fn set_schema_enabled(
+        &mut self,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((fid, did)) = self.selected.clone()
+            && let Some(doc) = self.library.doc_mut(&fid, &did)
+        {
+            doc.response_format = on.then(|| ResponseFormat {
+                name: "response".into(),
+                strict: true,
+                schema: String::new(),
+            });
+            self.library.save();
+        }
+        self.refresh_schema_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_schema_strict(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some((fid, did)) = self.selected.clone()
+            && let Some(doc) = self.library.doc_mut(&fid, &did)
+            && let Some(format) = doc.response_format.as_mut()
+        {
+            format.strict = on;
+            self.library.save();
+        }
+        cx.notify();
+    }
+
     pub(crate) fn set_stream(&mut self, on: bool, cx: &mut Context<Self>) {
         if let Some((fid, did)) = self.selected.clone()
             && let Some(doc) = self.library.doc_mut(&fid, &did)
@@ -419,7 +612,7 @@ impl Workspace {
 
     pub(crate) fn set_request_tab(
         &mut self,
-        tab: usize,
+        tab: super::RequestTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -428,15 +621,17 @@ impl Workspace {
             return;
         }
         self.request_tab = tab;
-        if old == 3 {
+        if old == super::RequestTab::RawJson {
             // Leaving raw: conn + params inputs may be stale after raw edits.
             self.refresh_static_inputs(window, cx);
         }
         match tab {
-            0 => self.sync_message_rows(window, cx),
-            2 => self.sync_header_rows(window, cx),
-            3 => self.regenerate_raw_json(window, cx),
-            _ => {}
+            super::RequestTab::Messages => self.sync_message_rows(window, cx),
+            super::RequestTab::Headers => self.sync_header_rows(window, cx),
+            super::RequestTab::Tools => self.sync_tool_rows(window, cx),
+            super::RequestTab::Schema => self.refresh_schema_inputs(window, cx),
+            super::RequestTab::RawJson => self.regenerate_raw_json(window, cx),
+            super::RequestTab::Params => {}
         }
         cx.notify();
     }
@@ -457,6 +652,8 @@ impl Workspace {
             &doc.model,
             &doc.messages,
             &doc.params,
+            &doc.tools,
+            doc.response_format.as_ref(),
         ))
         .unwrap_or_default();
         let command = curl::build(
@@ -1016,6 +1213,132 @@ impl Workspace {
         list.into_any_element()
     }
 
+    /// Tools tab: one block per tool — checkbox + name + description, the
+    /// JSON Schema parameters below (a warning icon marks text that will not
+    /// ride the request because it doesn't parse).
+    fn render_tools(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.tool_rows.is_empty() {
+            return self.empty_pane(IconName::Wrench, cx).into_any_element();
+        }
+        let tools = self
+            .selected_doc()
+            .map(|doc| doc.tools.clone())
+            .unwrap_or_default();
+
+        let mut list = v_flex().flex_1().min_h_0().overflow_y_scrollbar().py_2();
+        for (index, (row, tool)) in self.tool_rows.iter().zip(&tools).enumerate() {
+            let i = index;
+            let parameters = row.parameters.read(cx).value().to_string();
+            let invalid = !parameters.trim().is_empty()
+                && serde_json::from_str::<serde_json::Value>(&parameters).is_err();
+            list = list.child(
+                v_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Checkbox::new(SharedString::from(format!("tool-on-{i}")))
+                                    .checked(tool.enabled)
+                                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                        this.set_tool_enabled(i, *on, cx);
+                                    })),
+                            )
+                            .child(Input::new(&row.name).w(px(220.)))
+                            .child(Input::new(&row.description).flex_1().min_w_0())
+                            .child(
+                                Button::new(SharedString::from(format!("tool-del-{i}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Trash)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.remove_tool(i, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .when(invalid, |line| {
+                                line.child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .text_size(px(14.))
+                                        .text_color(cx.theme().danger)
+                                        .mt(px(8.)),
+                                )
+                            })
+                            .child(Textarea::new(&row.parameters).flex_1().min_w_0()),
+                    ),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// Schema tab (structured outputs; chat `response_format` / Responses
+    /// `text.format` — hidden on Anthropic). The enabled switch holds the
+    /// doc's None/Some state; off collapses the form to the empty state.
+    fn render_schema(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let format = self
+            .selected_doc()
+            .and_then(|doc| doc.response_format.clone());
+        let pane = v_flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .py_2()
+            .child(
+                self.param_row("enabled", cx).child(
+                    Switch::new("schema-on")
+                        .checked(format.is_some())
+                        .on_click(cx.listener(|this, on: &bool, window, cx| {
+                            this.set_schema_enabled(*on, window, cx);
+                        })),
+                ),
+            );
+        let Some(format) = format else {
+            return pane
+                .child(self.empty_pane(IconName::Braces, cx))
+                .into_any_element();
+        };
+        let schema = self.schema_editor.read(cx).value().to_string();
+        let invalid = !schema.trim().is_empty()
+            && serde_json::from_str::<serde_json::Value>(&schema).is_err();
+        pane.child(
+            self.param_row("name", cx)
+                .child(Input::new(&self.schema_name_input).w(px(220.))),
+        )
+        .child(
+            self.param_row("strict", cx).child(
+                Switch::new("schema-strict")
+                    .checked(format.strict)
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.set_schema_strict(*on, cx);
+                    })),
+            ),
+        )
+        .child(
+            h_flex()
+                .items_start()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .when(invalid, |line| {
+                    line.child(
+                        Icon::new(IconName::TriangleAlert)
+                            .text_size(px(14.))
+                            .text_color(cx.theme().danger)
+                            .mt(px(8.)),
+                    )
+                })
+                .child(Textarea::new(&self.schema_editor).flex_1().min_w_0()),
+        )
+        .into_any_element()
+    }
+
     fn render_raw_json(&mut self, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .flex_1()
@@ -1062,19 +1385,32 @@ impl Workspace {
         };
 
         let content = match self.request_tab {
-            0 => self.render_messages_editor(cx),
-            1 => self.render_params(&doc, cx),
-            2 => self.render_headers(cx),
-            _ => self.render_raw_json(cx),
+            super::RequestTab::Messages => self.render_messages_editor(cx),
+            super::RequestTab::Params => self.render_params(&doc, cx),
+            super::RequestTab::Headers => self.render_headers(cx),
+            super::RequestTab::Tools => self.render_tools(cx),
+            super::RequestTab::Schema => self.render_schema(cx),
+            super::RequestTab::RawJson => self.render_raw_json(cx),
         };
 
-        // Suffix actions: contextual Add (messages/headers tabs only — on
-        // Params/Raw it has no visible effect) + copy-as-cURL menu (real /
-        // masked key). The menu routes through a weak handle because dropdown
-        // closures get no listener context.
+        // The tab set is protocol-dependent (Schema has no Anthropic
+        // equivalent); the bar's click index maps back through that list.
+        let tabs = super::RequestTab::visible(doc.protocol);
+        let selected = tabs
+            .iter()
+            .position(|tab| *tab == self.request_tab)
+            .unwrap_or(0);
+
+        // Suffix actions: contextual Add (messages/headers/tools tabs — on
+        // Params/Schema/Raw it has no visible effect) + copy-as-cURL menu
+        // (real / masked key). The menu routes through a weak handle because
+        // dropdown closures get no listener context.
         let weak = cx.entity().downgrade();
-        let add_header_row = self.request_tab == 2;
-        let show_add = self.request_tab == 0 || self.request_tab == 2;
+        let add_tab = self.request_tab;
+        let show_add = matches!(
+            self.request_tab,
+            super::RequestTab::Messages | super::RequestTab::Headers | super::RequestTab::Tools
+        );
         let copied = self.copied_curl;
 
         v_flex()
@@ -1083,14 +1419,16 @@ impl Workspace {
             .child(self.render_connection_row(cx))
             .child(
                 TabBar::new("request-tabs")
-                    .selected_index(self.request_tab)
-                    .on_click(cx.listener(|this, index: &usize, window, cx| {
-                        this.set_request_tab(*index, window, cx);
-                    }))
-                    .child(Tab::new().label("Messages"))
-                    .child(Tab::new().label("Params"))
-                    .child(Tab::new().label("Headers"))
-                    .child(Tab::new().label("Raw JSON"))
+                    .selected_index(selected)
+                    .on_click({
+                        let tabs = tabs.clone();
+                        cx.listener(move |this, index: &usize, window, cx| {
+                            if let Some(tab) = tabs.get(*index) {
+                                this.set_request_tab(*tab, window, cx);
+                            }
+                        })
+                    })
+                    .children(tabs.iter().map(|tab| Tab::new().label(tab.label())))
                     .suffix(
                         h_flex()
                             .gap_1()
@@ -1101,10 +1439,14 @@ impl Workspace {
                                         .xsmall()
                                         .icon(IconName::Plus)
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            if add_header_row {
-                                                this.add_header(window, cx);
-                                            } else {
-                                                this.add_message(window, cx);
+                                            match add_tab {
+                                                super::RequestTab::Headers => {
+                                                    this.add_header(window, cx)
+                                                }
+                                                super::RequestTab::Tools => {
+                                                    this.add_tool(window, cx)
+                                                }
+                                                _ => this.add_message(window, cx),
                                             }
                                         })),
                                 )

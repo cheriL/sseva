@@ -38,6 +38,26 @@ pub fn decode_chat(event: &SseEvent) -> Vec<StreamItem> {
                 items.push(StreamItem::Delta(text.to_string()));
             }
         }
+        // Tool calls: streamed fragments under delta.tool_calls (the entry's
+        // `index` identifies the call), the complete array under
+        // message.tool_calls (no index — array position is the call index).
+        if let Some(calls) = choice
+            .pointer("/delta/tool_calls")
+            .and_then(Value::as_array)
+        {
+            for call in calls {
+                let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                items.extend(tool_call_items(call, index));
+            }
+        }
+        if let Some(calls) = choice
+            .pointer("/message/tool_calls")
+            .and_then(Value::as_array)
+        {
+            for (index, call) in calls.iter().enumerate() {
+                items.extend(tool_call_items(call, index));
+            }
+        }
     }
     if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
         items.push(StreamItem::Usage {
@@ -47,6 +67,32 @@ pub fn decode_chat(event: &SseEvent) -> Vec<StreamItem> {
     }
     if items.is_empty() {
         items.push(StreamItem::Ignored);
+    }
+    items
+}
+
+/// One tool_calls entry → start (+ argument fragment). The first streamed
+/// fragment carries `id`/`name`; later ones only `function.arguments`.
+fn tool_call_items(call: &Value, index: usize) -> Vec<StreamItem> {
+    let mut items = Vec::new();
+    if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
+        items.push(StreamItem::ToolStart {
+            index,
+            id: call
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            name: name.to_string(),
+        });
+    }
+    if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str)
+        && !args.is_empty()
+    {
+        items.push(StreamItem::ToolArgs {
+            index,
+            fragment: args.to_string(),
+        });
     }
     items
 }

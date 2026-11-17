@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::library::{ResponseFormat, ToolDef};
+
 /// Chat role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -90,8 +92,16 @@ impl Default for GenParams {
     }
 }
 
-/// Chat Completions request body from draft data (Raw JSON preview and the runner).
-pub fn chat_completions_body(model: &str, messages: &[DraftMessage], params: &GenParams) -> Value {
+/// Chat Completions request body from draft data (Raw JSON preview and the
+/// runner). Tools ride as `tools[].function`; the structured-output schema as
+/// `response_format.json_schema`.
+pub fn chat_completions_body(
+    model: &str,
+    messages: &[DraftMessage],
+    params: &GenParams,
+    tools: &[ToolDef],
+    response_format: Option<&ResponseFormat>,
+) -> Value {
     let mut body = json!({
         "model": model,
         "messages": messages
@@ -116,7 +126,44 @@ pub fn chat_completions_body(model: &str, messages: &[DraftMessage], params: &Ge
         // Ask the provider for a usage chunk so Metrics can show exact tokens.
         body["stream_options"] = json!({ "include_usage": true });
     }
+    let tools = chat_tools(tools);
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
+    if let Some((name, strict, schema)) = format_parts(response_format) {
+        body["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": { "name": name, "strict": strict, "schema": schema },
+        });
+    }
     body
+}
+
+/// Chat wire shape: `{"type":"function","function":{name,description?,parameters?}}`.
+fn chat_tools(tools: &[ToolDef]) -> Vec<Value> {
+    sendable_tools(tools)
+        .map(|tool| {
+            let mut function = json!({ "name": tool.name.trim() });
+            if !tool.description.trim().is_empty() {
+                function["description"] = json!(tool.description.trim());
+            }
+            if let Some(schema) = parse_schema(&tool.parameters) {
+                function["parameters"] = schema;
+            }
+            json!({ "type": "function", "function": function })
+        })
+        .collect()
+}
+
+/// The structured-output fields shared by `response_format` (chat) and
+/// `text.format` (responses); None while the schema text doesn't parse.
+fn format_parts(response_format: Option<&ResponseFormat>) -> Option<(String, bool, Value)> {
+    let format = response_format?;
+    Some((
+        format.name.trim().to_string(),
+        format.strict,
+        parse_schema(&format.schema)?,
+    ))
 }
 
 /// Everything the runner needs to execute one request.
@@ -127,22 +174,39 @@ pub struct BuiltRequest {
     pub body: String,
 }
 
-/// Assemble the full Chat Completions request from a request doc's parts.
-pub fn chat_completions_request(
-    host: &str,
-    auth_kind: AuthHeaderKind,
-    auth: &str,
-    custom: &[super::library::HeaderRow],
-    model: &str,
-    messages: &[DraftMessage],
-    params: &GenParams,
-) -> BuiltRequest {
-    BuiltRequest {
-        url: chat_completions_url(host),
-        headers: request_headers(auth_kind, auth, custom),
-        body: serde_json::to_string(&chat_completions_body(model, messages, params))
-            .unwrap_or_default(),
+/// Draft data parsed back out of a protocol body (Raw JSON → form).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedBody {
+    pub model: String,
+    pub messages: Vec<DraftMessage>,
+    pub params: GenParams,
+    pub tools: Vec<ToolDef>,
+    pub response_format: Option<ResponseFormat>,
+}
+
+// ---- tools & structured outputs -------------------------------------------
+
+/// JSON Schema text → wire value. Empty or invalid text is not sent — the
+/// editors flag invalid text so the omission is never silent.
+fn parse_schema(text: &str) -> Option<Value> {
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        serde_json::from_str(text).ok()
     }
+}
+
+/// Wire value → JSON Schema text for the editors (pretty = readable diffs).
+fn schema_text(schema: &Value) -> String {
+    serde_json::to_string_pretty(schema).unwrap_or_default()
+}
+
+/// Tools that actually ride the request: enabled, with a name.
+fn sendable_tools(tools: &[ToolDef]) -> impl Iterator<Item = &ToolDef> {
+    tools
+        .iter()
+        .filter(|tool| tool.enabled && !tool.name.trim().is_empty())
 }
 
 /// POST URL for Chat Completions from a base host. A full endpoint or a host
@@ -192,9 +256,7 @@ pub fn request_headers(
 }
 
 /// Parse a Chat Completions body back into draft data (Raw JSON → form).
-pub fn parse_chat_completions_body(
-    body: &Value,
-) -> Result<(String, Vec<DraftMessage>, GenParams), String> {
+pub fn parse_chat_completions_body(body: &Value) -> Result<ParsedBody, String> {
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -259,7 +321,60 @@ pub fn parse_chat_completions_body(
             })
             .collect::<Result<Vec<_>, _>>()?;
     }
-    Ok((model, messages, params))
+    Ok(ParsedBody {
+        model,
+        messages,
+        params,
+        tools: parse_chat_tools(body),
+        response_format: parse_json_schema_format(body.pointer("/response_format/json_schema")),
+    })
+}
+
+/// Chat `tools[]` → tool defs (entries without a `function` object are skipped).
+fn parse_chat_tools(body: &Value) -> Vec<ToolDef> {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            let function = tool.get("function")?;
+            Some(ToolDef {
+                name: function
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                description: function
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                parameters: function
+                    .get("parameters")
+                    .map(schema_text)
+                    .unwrap_or_default(),
+                enabled: true,
+            })
+        })
+        .collect()
+}
+
+/// A `response_format.json_schema` / `text.format` object → structured-output
+/// config (requires a `schema` to round-trip).
+fn parse_json_schema_format(format: Option<&Value>) -> Option<ResponseFormat> {
+    let format = format?;
+    Some(ResponseFormat {
+        name: format
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        strict: format
+            .get("strict")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        schema: schema_text(format.get("schema")?),
+    })
 }
 
 // ---- Responses -----------------------------------------------------------
@@ -268,7 +383,13 @@ pub fn parse_chat_completions_body(
 /// items (assistant history uses `output_text` parts, the rest `input_text`).
 /// `stop` has no Responses equivalent and is dropped; usage arrives in the
 /// `response.completed` event without a `stream_options` opt-in.
-pub fn responses_body(model: &str, messages: &[DraftMessage], params: &GenParams) -> Value {
+pub fn responses_body(
+    model: &str,
+    messages: &[DraftMessage],
+    params: &GenParams,
+    tools: &[ToolDef],
+    response_format: Option<&ResponseFormat>,
+) -> Value {
     let mut body = json!({
         "model": model,
         "input": messages
@@ -296,24 +417,25 @@ pub fn responses_body(model: &str, messages: &[DraftMessage], params: &GenParams
     if let Some(v) = params.max_tokens {
         body["max_output_tokens"] = json!(v);
     }
-    body
-}
-
-/// Assemble the full Responses request from a request doc's parts.
-pub fn responses_request(
-    host: &str,
-    auth_kind: AuthHeaderKind,
-    auth: &str,
-    custom: &[super::library::HeaderRow],
-    model: &str,
-    messages: &[DraftMessage],
-    params: &GenParams,
-) -> BuiltRequest {
-    BuiltRequest {
-        url: responses_url(host),
-        headers: request_headers(auth_kind, auth, custom),
-        body: serde_json::to_string(&responses_body(model, messages, params)).unwrap_or_default(),
+    let tools: Vec<_> = sendable_tools(tools)
+        .map(|tool| {
+            let mut wire = json!({ "type": "function", "name": tool.name.trim() });
+            if !tool.description.trim().is_empty() {
+                wire["description"] = json!(tool.description.trim());
+            }
+            if let Some(schema) = parse_schema(&tool.parameters) {
+                wire["parameters"] = schema;
+            }
+            wire
+        })
+        .collect();
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
     }
+    if let Some((name, strict, schema)) = format_parts(response_format) {
+        body["text"] = json!({ "format": { "type": "json_schema", "name": name, "strict": strict, "schema": schema } });
+    }
+    body
 }
 
 /// POST URL for Responses from a base host (same shape rules as chat).
@@ -331,9 +453,7 @@ pub fn responses_url(host: &str) -> String {
 }
 
 /// Parse a Responses body back into draft data (Raw JSON → form).
-pub fn parse_responses_body(
-    body: &Value,
-) -> Result<(String, Vec<DraftMessage>, GenParams), String> {
+pub fn parse_responses_body(body: &Value) -> Result<ParsedBody, String> {
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -406,7 +526,37 @@ pub fn parse_responses_body(
                 .ok_or_else(|| "max_output_tokens: expected integer".to_string())?,
         );
     }
-    Ok((model, messages, params))
+    Ok(ParsedBody {
+        model,
+        messages,
+        params,
+        tools: parse_flat_tools(body),
+        response_format: parse_json_schema_format(body.pointer("/text/format")),
+    })
+}
+
+/// Responses `tools[]` → tool defs (flat shape; non-function entries skipped).
+fn parse_flat_tools(body: &Value) -> Vec<ToolDef> {
+    body.get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tool| tool.get("type").and_then(Value::as_str) == Some("function"))
+        .map(|tool| ToolDef {
+            name: tool
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            description: tool
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            parameters: tool.get("parameters").map(schema_text).unwrap_or_default(),
+            enabled: true,
+        })
+        .collect()
 }
 
 // ---- Anthropic Messages ---------------------------------------------------
@@ -421,8 +571,15 @@ pub const ANTHROPIC_MAX_TOKENS_DEFAULT: u64 = 4096;
 /// Anthropic Messages request body. System messages lift into the top-level
 /// `system` param (the API rejects a system role inside `messages`);
 /// `max_tokens` is required and defaults; `stop` maps onto `stop_sequences`.
-/// Usage rides the message events — no `stream_options` opt-in exists.
-pub fn anthropic_body(model: &str, messages: &[DraftMessage], params: &GenParams) -> Value {
+/// Usage rides the message events — no `stream_options` opt-in exists. Tools
+/// carry `input_schema` (required on this wire — `{}` when the editor text
+/// doesn't parse); there is no structured-output equivalent.
+pub fn anthropic_body(
+    model: &str,
+    messages: &[DraftMessage],
+    params: &GenParams,
+    tools: &[ToolDef],
+) -> Value {
     let system = messages
         .iter()
         .filter(|m| m.role == Role::System)
@@ -451,24 +608,22 @@ pub fn anthropic_body(model: &str, messages: &[DraftMessage], params: &GenParams
     if !params.stop.is_empty() {
         body["stop_sequences"] = json!(params.stop);
     }
-    body
-}
-
-/// Assemble the full Anthropic Messages request from a request doc's parts.
-pub fn anthropic_request(
-    host: &str,
-    auth_kind: AuthHeaderKind,
-    auth: &str,
-    custom: &[super::library::HeaderRow],
-    model: &str,
-    messages: &[DraftMessage],
-    params: &GenParams,
-) -> BuiltRequest {
-    BuiltRequest {
-        url: anthropic_url(host),
-        headers: anthropic_headers(auth_kind, auth, custom),
-        body: serde_json::to_string(&anthropic_body(model, messages, params)).unwrap_or_default(),
+    let tools: Vec<_> = sendable_tools(tools)
+        .map(|tool| {
+            let mut wire = json!({
+                "name": tool.name.trim(),
+                "input_schema": parse_schema(&tool.parameters).unwrap_or(json!({})),
+            });
+            if !tool.description.trim().is_empty() {
+                wire["description"] = json!(tool.description.trim());
+            }
+            wire
+        })
+        .collect();
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
     }
+    body
 }
 
 /// POST URL for Anthropic Messages from a base host (same shape rules as chat).
@@ -506,10 +661,9 @@ pub fn anthropic_headers(
 
 /// Parse an Anthropic body back into draft data (Raw JSON → form). The
 /// top-level `system` (and any system-role messages) becomes the leading
-/// system message; content block arrays join their text blocks.
-pub fn parse_anthropic_body(
-    body: &Value,
-) -> Result<(String, Vec<DraftMessage>, GenParams), String> {
+/// system message; content block arrays join their text blocks. Tools carry
+/// `input_schema`; there is no structured-output field on this wire.
+pub fn parse_anthropic_body(body: &Value) -> Result<ParsedBody, String> {
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -607,7 +761,36 @@ pub fn parse_anthropic_body(
             })
             .collect::<Result<Vec<_>, _>>()?;
     }
-    Ok((model, messages, params))
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|tool| ToolDef {
+            name: tool
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            description: tool
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            parameters: tool
+                .get("input_schema")
+                .map(schema_text)
+                .unwrap_or_default(),
+            enabled: true,
+        })
+        .collect();
+    Ok(ParsedBody {
+        model,
+        messages,
+        params,
+        tools,
+        response_format: None,
+    })
 }
 
 /// Message content as one string: a bare string, or an array of content
@@ -637,44 +820,34 @@ pub fn build_body(
     model: &str,
     messages: &[DraftMessage],
     params: &GenParams,
+    tools: &[ToolDef],
+    response_format: Option<&ResponseFormat>,
 ) -> Value {
     match kind {
-        ProtocolKind::ChatCompletions => chat_completions_body(model, messages, params),
-        ProtocolKind::Responses => responses_body(model, messages, params),
-        ProtocolKind::Anthropic => anthropic_body(model, messages, params),
+        ProtocolKind::ChatCompletions => {
+            chat_completions_body(model, messages, params, tools, response_format)
+        }
+        ProtocolKind::Responses => responses_body(model, messages, params, tools, response_format),
+        // No structured-output equivalent on this wire.
+        ProtocolKind::Anthropic => anthropic_body(model, messages, params, tools),
     }
 }
 
-/// Full request for a request doc's protocol.
+/// Full request for a request doc's protocol: its URL, its protocol-aware
+/// headers (what Send posts and what the models fetch carries), and the body.
 pub fn build_request(doc: &super::library::RequestDoc) -> BuiltRequest {
-    match doc.protocol {
-        ProtocolKind::ChatCompletions => chat_completions_request(
-            &doc.host,
-            doc.auth_header,
-            &doc.auth,
-            &doc.headers,
+    BuiltRequest {
+        url: build_url(doc.protocol, &doc.host),
+        headers: doc_headers(doc),
+        body: serde_json::to_string(&build_body(
+            doc.protocol,
             &doc.model,
             &doc.messages,
             &doc.params,
-        ),
-        ProtocolKind::Responses => responses_request(
-            &doc.host,
-            doc.auth_header,
-            &doc.auth,
-            &doc.headers,
-            &doc.model,
-            &doc.messages,
-            &doc.params,
-        ),
-        ProtocolKind::Anthropic => anthropic_request(
-            &doc.host,
-            doc.auth_header,
-            &doc.auth,
-            &doc.headers,
-            &doc.model,
-            &doc.messages,
-            &doc.params,
-        ),
+            &doc.tools,
+            doc.response_format.as_ref(),
+        ))
+        .unwrap_or_default(),
     }
 }
 
@@ -738,10 +911,7 @@ pub fn build_url(kind: ProtocolKind, host: &str) -> String {
 }
 
 /// Parse a protocol body back into draft data (Raw JSON → form).
-pub fn parse_body(
-    kind: ProtocolKind,
-    body: &Value,
-) -> Result<(String, Vec<DraftMessage>, GenParams), String> {
+pub fn parse_body(kind: ProtocolKind, body: &Value) -> Result<ParsedBody, String> {
     match kind {
         ProtocolKind::ChatCompletions => parse_chat_completions_body(body),
         ProtocolKind::Responses => parse_responses_body(body),
@@ -784,6 +954,8 @@ mod tests {
             "glm-4.7",
             &[msg(Role::System, "be brief"), msg(Role::User, "hi")],
             &params,
+            &[],
+            None,
         );
         assert_eq!(body["model"], "glm-4.7");
         assert_eq!(body["messages"][0]["role"], "system");
@@ -797,9 +969,16 @@ mod tests {
 
     #[test]
     fn default_params_omit_all_optionals() {
-        let body = chat_completions_body("m", &[], &GenParams::default());
+        let body = chat_completions_body("m", &[], &GenParams::default(), &[], None);
         assert_eq!(body["stream"], true);
-        for key in ["temperature", "top_p", "max_tokens", "stop"] {
+        for key in [
+            "temperature",
+            "top_p",
+            "max_tokens",
+            "stop",
+            "tools",
+            "response_format",
+        ] {
             assert!(body.get(key).is_none(), "{key} should be absent");
         }
     }
@@ -808,12 +987,12 @@ mod tests {
     fn stream_options_only_when_streaming() {
         let mut params = GenParams::default();
         assert_eq!(
-            chat_completions_body("m", &[], &params)["stream_options"]["include_usage"],
+            chat_completions_body("m", &[], &params, &[], None)["stream_options"]["include_usage"],
             true
         );
         params.stream = false;
         assert!(
-            chat_completions_body("m", &[], &params)
+            chat_completions_body("m", &[], &params, &[], None)
                 .get("stream_options")
                 .is_none()
         );

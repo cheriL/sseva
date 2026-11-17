@@ -198,12 +198,13 @@ fn body_parse_roundtrip() {
             content: "hi".into(),
         },
     ];
-    let body = chat_completions_body("glm-4.7", &messages, &params);
-    let (model, back_messages, back_params) =
-        parse_chat_completions_body(&body).expect("round-trip parses");
-    assert_eq!(model, "glm-4.7");
-    assert_eq!(back_messages, messages);
-    assert_eq!(back_params, params);
+    let body = chat_completions_body("glm-4.7", &messages, &params, &[], None);
+    let draft = parse_chat_completions_body(&body).expect("round-trip parses");
+    assert_eq!(draft.model, "glm-4.7");
+    assert_eq!(draft.messages, messages);
+    assert_eq!(draft.params, params);
+    assert!(draft.tools.is_empty());
+    assert_eq!(draft.response_format, None);
 }
 
 #[test]
@@ -230,8 +231,14 @@ fn curl_export() {
     }];
     let doc_headers = [header("X-Trace", "a b", true)];
     let url = chat_completions_url("https://api.deepseek.com");
-    let body =
-        serde_json::to_string(&chat_completions_body("deepseek-chat", &messages, &params)).unwrap();
+    let body = serde_json::to_string(&chat_completions_body(
+        "deepseek-chat",
+        &messages,
+        &params,
+        &[],
+        None,
+    ))
+    .unwrap();
 
     // Masked variant.
     let masked = curl::build(

@@ -3,8 +3,9 @@
 
 Streams a Chat Completions (--api chat), Responses (--api responses) or
 Anthropic Messages (--api anthropic) reply, then the usage chunk/event and
-the protocol's terminal marker. Run with -I so a stray json.py in the tree
-can't shadow stdlib.
+the protocol's terminal marker. --tools appends a streamed get_weather tool
+call after the text. Run with -I so a stray json.py in the tree can't
+shadow stdlib.
 """
 
 import argparse
@@ -30,6 +31,11 @@ def sse(payload: dict, event: str | None = None) -> bytes:
         lines.append(f"event: {event}")
     lines.append(f"data: {json.dumps(payload, separators=(',', ':'))}")
     return ("\n".join(lines) + "\n\n").encode()
+
+
+# --tools: the streamed get_weather call's arguments, split into fragments.
+TOOL_ARGS_JSON = '{"city":"Paris","unit":"C"}'
+TOOL_ARGS_FRAGMENTS = ['{"city":', '"Paris",', '"unit":"C"}']
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -70,8 +76,12 @@ class Handler(BaseHTTPRequestHandler):
                   "choices": [{"index": 0, "delta": {"content": word + " "},
                                "finish_reason": None}]})
             time.sleep(self.server.delay_ms / 1000)
+        finish = "stop"
+        if self.server.tools:
+            self.tool_call_chat(send)
+            finish = "tool_calls"
         send({"id": "chatcmpl-mock", "object": "chat.completion.chunk",
-              "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+              "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
         prompt_tokens = 28
         completion_tokens = len(REPLY) // 4
         send({"id": "chatcmpl-mock", "object": "chat.completion.chunk",
@@ -79,6 +89,21 @@ class Handler(BaseHTTPRequestHandler):
               "usage": {"prompt_tokens": prompt_tokens,
                         "completion_tokens": completion_tokens,
                         "total_tokens": prompt_tokens + completion_tokens}})
+
+    def tool_call_chat(self, send) -> None:
+        send({"id": "chatcmpl-mock", "object": "chat.completion.chunk",
+              "choices": [{"index": 0, "finish_reason": None,
+                           "delta": {"tool_calls": [{
+                               "index": 0, "id": "call_mock_1", "type": "function",
+                               "function": {"name": "get_weather",
+                                            "arguments": ""}}]}}]})
+        for fragment in TOOL_ARGS_FRAGMENTS:
+            send({"id": "chatcmpl-mock", "object": "chat.completion.chunk",
+                  "choices": [{"index": 0, "finish_reason": None,
+                               "delta": {"tool_calls": [{
+                                   "index": 0,
+                                   "function": {"arguments": fragment}}]}}]})
+            time.sleep(self.server.delay_ms / 1000)
 
     def stream_responses(self, send, words: list[str]) -> None:
         send({"type": "response.created", "response": {"id": "resp_mock"}},
@@ -107,6 +132,8 @@ class Handler(BaseHTTPRequestHandler):
         send({"type": "response.output_item.done", "output_index": 0,
               "item": {"type": "message", "role": "assistant", "id": "msg_0"}},
              event="response.output_item.done")
+        if self.server.tools:
+            self.tool_call_responses(send)
         input_tokens, output_tokens = 28, len(REPLY) // 4
         send({"type": "response.completed",
               "response": {"id": "resp_mock", "status": "completed",
@@ -114,6 +141,27 @@ class Handler(BaseHTTPRequestHandler):
                                      "output_tokens": output_tokens,
                                      "total_tokens": input_tokens + output_tokens}}},
              event="response.completed")
+
+    def tool_call_responses(self, send) -> None:
+        send({"type": "response.output_item.added", "output_index": 1,
+              "item": {"type": "function_call", "id": "fc_mock",
+                       "call_id": "call_mock_1", "name": "get_weather",
+                       "arguments": ""}},
+             event="response.output_item.added")
+        for fragment in TOOL_ARGS_FRAGMENTS:
+            send({"type": "response.function_call_arguments.delta",
+                  "item_id": "fc_mock", "output_index": 1, "delta": fragment},
+                 event="response.function_call_arguments.delta")
+            time.sleep(self.server.delay_ms / 1000)
+        send({"type": "response.function_call_arguments.done",
+              "item_id": "fc_mock", "output_index": 1,
+              "arguments": TOOL_ARGS_JSON},
+             event="response.function_call_arguments.done")
+        send({"type": "response.output_item.done", "output_index": 1,
+              "item": {"type": "function_call", "id": "fc_mock",
+                       "call_id": "call_mock_1", "name": "get_weather",
+                       "arguments": TOOL_ARGS_JSON}},
+             event="response.output_item.done")
 
     def stream_anthropic(self, send, words: list[str]) -> None:
         send({"type": "message_start",
@@ -132,11 +180,28 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(self.server.delay_ms / 1000)
         send({"type": "content_block_stop", "index": 0},
              event="content_block_stop")
+        stop_reason = "end_turn"
+        if self.server.tools:
+            self.tool_call_anthropic(send)
+            stop_reason = "tool_use"
         send({"type": "message_delta",
-              "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+              "delta": {"stop_reason": stop_reason, "stop_sequence": None},
               "usage": {"output_tokens": len(REPLY) // 4}},
              event="message_delta")
         send({"type": "message_stop"}, event="message_stop")
+
+    def tool_call_anthropic(self, send) -> None:
+        send({"type": "content_block_start", "index": 1,
+              "content_block": {"type": "tool_use", "id": "toolu_mock_1",
+                                "name": "get_weather", "input": {}}},
+             event="content_block_start")
+        for fragment in TOOL_ARGS_FRAGMENTS:
+            send({"type": "content_block_delta", "index": 1,
+                  "delta": {"type": "input_json_delta", "partial_json": fragment}},
+                 event="content_block_delta")
+            time.sleep(self.server.delay_ms / 1000)
+        send({"type": "content_block_stop", "index": 1},
+             event="content_block_stop")
 
     def log_message(self, *args) -> None:  # quiet
         pass
@@ -150,13 +215,17 @@ def main() -> None:
                         help="cap the number of delta chunks (default: all words)")
     parser.add_argument("--api", choices=("chat", "responses", "anthropic"),
                         default="chat", help="wire protocol to speak (default: chat)")
+    parser.add_argument("--tools", action="store_true",
+                        help="append a streamed get_weather tool call after the text")
     args = parser.parse_args()
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.delay_ms = args.delay_ms  # type: ignore[attr-defined]
     server.chunks = args.chunks  # type: ignore[attr-defined]
     server.api = args.api  # type: ignore[attr-defined]
-    print(f"mock SSE ({args.api}) on http://127.0.0.1:{args.port} (delay {args.delay_ms}ms)")
+    server.tools = args.tools  # type: ignore[attr-defined]
+    print(f"mock SSE ({args.api}{', tools' if args.tools else ''}) "
+          f"on http://127.0.0.1:{args.port} (delay {args.delay_ms}ms)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

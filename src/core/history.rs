@@ -9,10 +9,10 @@ use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    library::HeaderRow,
+    library::{HeaderRow, ResponseFormat, ToolDef},
     metrics::MetricsAccumulator,
     paths,
-    protocol::ProtocolKind,
+    protocol::{ProtocolKind, ToolCallRecord},
     request::{DraftMessage, GenParams},
 };
 
@@ -20,6 +20,8 @@ pub const MAX_ENTRIES: usize = 200;
 const TEXT_CAP: usize = 64 * 1024;
 const RAW_CAP: usize = 128 * 1024;
 const TIMELINE_CAP: usize = 1_000;
+const TOOL_ARGS_CAP: usize = 64 * 1024;
+const TOOL_CALLS_CAP: usize = 32;
 
 /// One Timeline-view row (per SSE data event). Persisted with history.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -55,6 +57,8 @@ pub struct HistoryEntry {
     pub params: GenParams,
     pub messages: Vec<DraftMessage>,
     pub headers: Vec<HeaderRow>,
+    pub tools: Vec<ToolDef>,
+    pub response_format: Option<ResponseFormat>,
     pub status: HistoryStatus,
     pub response_status: Option<u16>,
     /// One-line failure summary.
@@ -63,6 +67,8 @@ pub struct HistoryEntry {
     pub text_truncated: bool,
     pub raw: String,
     pub timeline: Vec<TimelineRow>,
+    /// Tool calls the model made (assembled arguments).
+    pub tool_calls: Vec<ToolCallRecord>,
     pub metrics: MetricsAccumulator,
 }
 
@@ -79,6 +85,8 @@ impl Default for HistoryEntry {
             params: GenParams::default(),
             messages: Vec::new(),
             headers: Vec::new(),
+            tools: Vec::new(),
+            response_format: None,
             status: HistoryStatus::Ok,
             response_status: None,
             error: None,
@@ -86,6 +94,7 @@ impl Default for HistoryEntry {
             text_truncated: false,
             raw: String::new(),
             timeline: Vec::new(),
+            tool_calls: Vec::new(),
             metrics: MetricsAccumulator::default(),
         }
     }
@@ -109,6 +118,10 @@ impl HistoryEntry {
             // Newest rows are at the end; keep those.
             self.timeline.drain(0..self.timeline.len() - TIMELINE_CAP);
         }
+        for call in &mut self.tool_calls {
+            cap(&mut call.arguments, TOOL_ARGS_CAP, "…");
+        }
+        self.tool_calls.truncate(TOOL_CALLS_CAP);
     }
 }
 
@@ -238,6 +251,8 @@ mod tests {
             params: doc.params.clone(),
             messages: doc.messages.clone(),
             headers: doc.headers.clone(),
+            tools: doc.tools.clone(),
+            response_format: doc.response_format.clone(),
             status: HistoryStatus::Ok,
             response_status: Some(200),
             error: None,
@@ -245,6 +260,7 @@ mod tests {
             text_truncated: false,
             raw: "HTTP 200\n".into(),
             timeline: timeline.to_vec(),
+            tool_calls: Vec::new(),
             metrics: MetricsAccumulator::default(),
         }
     }

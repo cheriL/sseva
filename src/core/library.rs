@@ -26,6 +26,40 @@ fn default_enabled() -> bool {
     true
 }
 
+/// One tool offered to the model (the Tools tab). `parameters` is JSON Schema
+/// text — it rides the request only when it parses; the editor flags invalid
+/// text and the builder drops it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolDef {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// JSON Schema for the arguments (raw JSON text; empty = omitted).
+    #[serde(default)]
+    pub parameters: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+/// Structured-output config (the Schema tab). Chat Completions sends it as
+/// `response_format`, Responses as `text.format`; Anthropic has no equivalent
+/// (the tab is hidden there). `schema` is JSON Schema text — same
+/// parses-or-dropped rule as [`ToolDef::parameters`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResponseFormat {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_strict")]
+    pub strict: bool,
+    #[serde(default)]
+    pub schema: String,
+}
+
+fn default_strict() -> bool {
+    true
+}
+
 /// A saved request config — everything needed to re-run one call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RequestDoc {
@@ -50,6 +84,11 @@ pub struct RequestDoc {
     pub messages: Vec<DraftMessage>,
     #[serde(default)]
     pub headers: Vec<HeaderRow>,
+    #[serde(default)]
+    pub tools: Vec<ToolDef>,
+    /// Structured-output schema (None = off).
+    #[serde(default)]
+    pub response_format: Option<ResponseFormat>,
 }
 
 impl RequestDoc {
@@ -65,6 +104,8 @@ impl RequestDoc {
             params: GenParams::default(),
             messages: Vec::new(),
             headers: Vec::new(),
+            tools: Vec::new(),
+            response_format: None,
         }
     }
 }
@@ -195,6 +236,13 @@ mod tests {
                 value: "1".into(),
                 enabled: true,
             }],
+            tools: vec![ToolDef {
+                name: "get_weather".into(),
+                description: "Current weather".into(),
+                parameters: r#"{"type":"object"}"#.into(),
+                enabled: true,
+            }],
+            response_format: None,
         });
         lib.folders.push(folder);
         lib
@@ -228,6 +276,24 @@ mod tests {
         assert_eq!(doc.params, GenParams::default());
         assert!(doc.messages.is_empty());
         assert!(doc.headers.is_empty());
+        assert!(doc.tools.is_empty());
+        assert_eq!(doc.response_format, None);
+
+        // Tools + schema persist and reload (serde defaults keep library.json
+        // from before the Tools tab loading).
+        let doc: RequestDoc = serde_json::from_value(serde_json::json!({
+            "id": "d", "name": "n",
+            "tools": [{"name": "t", "parameters": "{\"type\":\"object\"}"}],
+            "response_format": {"name": "out", "schema": "{}"}
+        }))
+        .unwrap();
+        assert_eq!(doc.tools.len(), 1);
+        assert_eq!(doc.tools[0].name, "t");
+        assert!(doc.tools[0].enabled); // defaults on
+        assert_eq!(doc.tools[0].parameters, "{\"type\":\"object\"}");
+        let format = doc.response_format.unwrap();
+        assert_eq!(format.name, "out");
+        assert!(format.strict); // defaults on
     }
 
     #[test]

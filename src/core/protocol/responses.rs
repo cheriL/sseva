@@ -35,6 +35,44 @@ pub fn decode_responses(event: &SseEvent) -> Vec<StreamItem> {
             Some(text) if !text.is_empty() => vec![StreamItem::Delta(text.to_string())],
             _ => vec![StreamItem::Ignored],
         },
+        // A function_call output item opens a tool call (`call_id` is the
+        // handle echoed back in follow-up requests; older wires carry `id`).
+        Some("response.output_item.added") => {
+            match value.pointer("/item/type").and_then(Value::as_str) {
+                Some("function_call") => vec![StreamItem::ToolStart {
+                    index: value
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize,
+                    id: value
+                        .pointer("/item/call_id")
+                        .or_else(|| value.pointer("/item/id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: value
+                        .pointer("/item/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                }],
+                _ => vec![StreamItem::Ignored],
+            }
+        }
+        // Argument fragments; the `.done` twin carries the full string again
+        // and stays Ignored so assembled fragments are not duplicated.
+        Some("response.function_call_arguments.delta") => {
+            match value.get("delta").and_then(Value::as_str) {
+                Some(fragment) if !fragment.is_empty() => vec![StreamItem::ToolArgs {
+                    index: value
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize,
+                    fragment: fragment.to_string(),
+                }],
+                _ => vec![StreamItem::Ignored],
+            }
+        }
         // Terminal states carry the final response object; usage (when the
         // provider reports it) maps input/output onto prompt/completion.
         Some("response.completed") | Some("response.incomplete") => {
@@ -67,7 +105,8 @@ pub fn decode_responses(event: &SseEvent) -> Vec<StreamItem> {
 }
 
 /// Non-streaming response body: `output[].content[].text` where the part type
-/// is `output_text`, plus usage. A `failed` status surfaces the error.
+/// is `output_text`, `function_call` output items as complete tool calls, plus
+/// usage. A `failed` status surfaces the error.
 fn decode_non_stream(value: &Value) -> Vec<StreamItem> {
     if value.pointer("/error/message").is_some() {
         let message = value
@@ -77,23 +116,58 @@ fn decode_non_stream(value: &Value) -> Vec<StreamItem> {
         return vec![StreamItem::Failed(message.to_string())];
     }
     let mut items = Vec::new();
-    if let Some(outputs) = value.get("output").and_then(Value::as_array) {
-        let mut text = String::new();
-        for part in outputs
-            .iter()
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
-            .filter_map(|item| item.get("content").and_then(Value::as_array))
-            .flatten()
-        {
-            if part.get("type").and_then(Value::as_str) == Some("output_text")
-                && let Some(chunk) = part.get("text").and_then(Value::as_str)
-            {
-                text.push_str(chunk);
+    let mut text = String::new();
+    for (index, item) in value
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        match item.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                for part in item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if part.get("type").and_then(Value::as_str) == Some("output_text")
+                        && let Some(chunk) = part.get("text").and_then(Value::as_str)
+                    {
+                        text.push_str(chunk);
+                    }
+                }
             }
+            Some("function_call") => {
+                items.push(StreamItem::ToolStart {
+                    index,
+                    id: item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+                if let Some(args) = item.get("arguments").and_then(Value::as_str)
+                    && !args.is_empty()
+                {
+                    items.push(StreamItem::ToolArgs {
+                        index,
+                        fragment: args.to_string(),
+                    });
+                }
+            }
+            _ => {}
         }
-        if !text.is_empty() {
-            items.push(StreamItem::Delta(text));
-        }
+    }
+    if !text.is_empty() {
+        items.insert(0, StreamItem::Delta(text));
     }
     if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
         items.push(usage_item(Some(usage)));

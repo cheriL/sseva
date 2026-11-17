@@ -31,7 +31,7 @@ use sseva::core::metrics::{MetricsAccumulator, Usage};
 use sseva::core::protocol::chat::ChatCompletions;
 use sseva::core::protocol::messages::Anthropic;
 use sseva::core::protocol::responses::Responses;
-use sseva::core::protocol::{Protocol, ProtocolKind, StreamItem};
+use sseva::core::protocol::{Protocol, ProtocolKind, StreamItem, ToolCalls};
 use sseva::core::request::{AuthHeaderKind, build_request, doc_headers, models_url};
 use sseva::core::runner::{self, RunnerEvent, spawn_run};
 use sseva::core::settings::{Settings, ThemeChoice};
@@ -43,6 +43,53 @@ gpui_kit::actions!(sseva, [SendRequest]);
 // toast instead of stacking (repeated fetches / failures keep one slot each).
 struct ModelFetchNotice;
 struct RunFailureNotice;
+
+/// Request-pane tabs. Schema has no Anthropic equivalent, so it is only
+/// offered on the other protocols (see [`RequestTab::visible`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestTab {
+    Messages,
+    Params,
+    Headers,
+    Tools,
+    Schema,
+    RawJson,
+}
+
+impl RequestTab {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            RequestTab::Messages => "Messages",
+            RequestTab::Params => "Params",
+            RequestTab::Headers => "Headers",
+            RequestTab::Tools => "Tools",
+            RequestTab::Schema => "Schema",
+            RequestTab::RawJson => "Raw JSON",
+        }
+    }
+
+    /// Tabs offered for a protocol, in bar order.
+    pub(crate) fn visible(protocol: ProtocolKind) -> Vec<Self> {
+        let all = [
+            RequestTab::Messages,
+            RequestTab::Params,
+            RequestTab::Headers,
+            RequestTab::Tools,
+            RequestTab::Schema,
+            RequestTab::RawJson,
+        ];
+        all.into_iter()
+            .filter(|tab| *tab != RequestTab::Schema || protocol != ProtocolKind::Anthropic)
+            .collect()
+    }
+}
+
+/// Editor entities for one Tools-tab row.
+pub(crate) struct ToolRow {
+    pub name: Entity<InputState>,
+    pub description: Entity<InputState>,
+    pub parameters: Entity<TextareaState>,
+}
 
 /// Inline rename target in the sidebar (folder row or a doc inside it).
 pub(crate) struct RenameState {
@@ -72,6 +119,8 @@ pub(crate) struct RunState {
     /// Raw wire view: response head + SSE event blocks.
     pub raw: String,
     pub timeline: Vec<TimelineRow>,
+    /// Tool calls the model makes, assembled from streamed fragments.
+    pub tool_calls: ToolCalls,
     pub metrics: MetricsAccumulator,
     pub error: Option<RunError>,
     pub started: Instant,
@@ -149,7 +198,7 @@ fn timeline_text(event_name: Option<&str>, delta: Option<&str>, data: &str, done
 }
 
 pub struct Workspace {
-    pub(crate) request_tab: usize,
+    pub(crate) request_tab: RequestTab,
     pub(crate) response_tab: usize,
     /// Sidebar section shown behind the icon tab strip (0 requests, 1 history).
     pub(crate) sidebar_tab: usize,
@@ -176,6 +225,10 @@ pub struct Workspace {
     // selection change, structural edits, and tab entry (see request_pane.rs).
     pub(crate) message_rows: Vec<Entity<TextareaState>>,
     pub(crate) header_rows: Vec<(Entity<InputState>, Entity<InputState>)>,
+    pub(crate) tool_rows: Vec<ToolRow>,
+    // Schema-tab editors (always alive; values set on selection/tab entry).
+    pub(crate) schema_name_input: Entity<InputState>,
+    pub(crate) schema_editor: Entity<TextareaState>,
     pub(crate) raw_json_editor: Entity<EditorState>,
     pub(crate) raw_json_error: Option<String>,
     /// True for ~1.2s after Copy-as-cURL (icon flash feedback).
@@ -284,6 +337,27 @@ impl Workspace {
         })
         .detach();
 
+        // Schema-tab editors (structured outputs); writes land only while the
+        // doc has the feature enabled (the tab's switch).
+        let schema_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("schema name"));
+        let schema_editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 12)
+                .placeholder(r#"{ "type": "object", ... }"#)
+        });
+        cx.subscribe(&schema_name_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.apply_schema_edits(cx) {
+                this.library.save();
+            }
+        })
+        .detach();
+        cx.subscribe(&schema_editor, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.apply_schema_edits(cx) {
+                this.library.save();
+            }
+        })
+        .detach();
+
         let library = Library::load();
         let expanded = library.folders.iter().map(|f| f.id.clone()).collect();
         // Open the first saved doc, if any.
@@ -293,7 +367,7 @@ impl Workspace {
             .find_map(|f| f.requests.first().map(|d| (f.id.clone(), d.id.clone())));
 
         let mut this = Self {
-            request_tab: 0,
+            request_tab: RequestTab::Messages,
             response_tab: 0,
             sidebar_tab: 0,
             stream_markdown: true,
@@ -313,6 +387,9 @@ impl Workspace {
             stop_input,
             message_rows: Vec::new(),
             header_rows: Vec::new(),
+            tool_rows: Vec::new(),
+            schema_name_input,
+            schema_editor,
             raw_json_editor,
             raw_json_error: None,
             copied_curl: false,
@@ -380,7 +457,11 @@ impl Workspace {
             changed = true;
         }
         if changed {
-            if self.request_tab == 3 {
+            if kind == ProtocolKind::Anthropic && self.request_tab == RequestTab::Schema {
+                // No structured-output equivalent on this wire.
+                self.request_tab = RequestTab::Tools;
+            }
+            if self.request_tab == RequestTab::RawJson {
                 // The raw JSON preview is protocol-shaped; rebuild it.
                 self.regenerate_raw_json(window, cx);
             }
@@ -658,6 +739,8 @@ impl Workspace {
             params: entry.params,
             messages: entry.messages,
             headers: entry.headers,
+            tools: entry.tools,
+            response_format: entry.response_format,
         };
         self.start_run(doc, window, cx);
     }
@@ -696,6 +779,7 @@ impl Workspace {
             text_truncated: false,
             raw: String::new(),
             timeline: Vec::new(),
+            tool_calls: ToolCalls::default(),
             metrics: MetricsAccumulator::default(),
             error: None,
             started: Instant::now(),
@@ -753,6 +837,8 @@ impl Workspace {
             params: run.doc.params.clone(),
             messages: run.doc.messages.clone(),
             headers: run.doc.headers.clone(),
+            tools: run.doc.tools.clone(),
+            response_format: run.doc.response_format.clone(),
             status,
             response_status: run.response_status,
             error: run.error.as_ref().map(RunError::summary),
@@ -760,6 +846,7 @@ impl Workspace {
             text_truncated: run.text_truncated,
             raw: run.raw.clone(),
             timeline: run.timeline.clone(),
+            tool_calls: run.tool_calls.records().to_vec(),
             metrics: run.metrics.clone(),
         });
         cx.notify();
@@ -796,6 +883,16 @@ impl Workspace {
                     StreamItem::Delta(text) => Some(text.as_str()),
                     _ => None,
                 });
+                // Tool events summarize as `→ name` / `name {fragment…}` when
+                // the event carries no text delta.
+                let tool_line = items.iter().find_map(|item| match item {
+                    StreamItem::ToolStart { name, .. } => Some(format!("→ {name}")),
+                    StreamItem::ToolArgs { index, fragment } => {
+                        Some(format!("{} {fragment}", run.tool_calls.name_for(*index)))
+                    }
+                    _ => None,
+                });
+                let delta = delta.or(tool_line.as_deref());
                 run.timeline.push(TimelineRow {
                     elapsed_ms,
                     done,
@@ -824,6 +921,13 @@ impl Workspace {
                             prompt_tokens,
                             completion_tokens,
                         }),
+                        StreamItem::ToolStart { index, id, name } => {
+                            run.metrics.note_tool_call();
+                            run.tool_calls.start(index, &id, &name);
+                        }
+                        StreamItem::ToolArgs { index, fragment } => {
+                            run.tool_calls.push_args(index, &fragment);
+                        }
                         StreamItem::Done => {}
                         StreamItem::Failed(message) => {
                             let error = RunError::Transport(message);

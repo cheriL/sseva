@@ -198,6 +198,8 @@ fn body_maps_messages_to_typed_input() {
             msg(Role::Assistant, "hello"),
         ],
         &params,
+        &[],
+        None,
     );
     assert_eq!(body["model"], "gpt-5.2");
     assert_eq!(body["input"][0]["role"], "system");
@@ -252,30 +254,29 @@ fn parse_roundtrip() {
         stream: false,
     };
     let messages = vec![msg(Role::User, "hi"), msg(Role::Assistant, "hello")];
-    let body = responses_body("gpt-5.2", &messages, &params);
-    let (model, back_messages, back_params) =
-        parse_responses_body(&body).expect("round-trip parses");
-    assert_eq!(model, "gpt-5.2");
-    assert_eq!(back_messages, messages);
-    assert_eq!(back_params, params);
+    let body = responses_body("gpt-5.2", &messages, &params, &[], None);
+    let draft = parse_responses_body(&body).expect("round-trip parses");
+    assert_eq!(draft.model, "gpt-5.2");
+    assert_eq!(draft.messages, messages);
+    assert_eq!(draft.params, params);
 }
 
 #[test]
 fn parse_accepts_string_input_and_developer_role() {
-    let (model, messages, params) = parse_responses_body(&json!({
+    let draft = parse_responses_body(&json!({
         "model": "gpt-5.2",
         "input": "hello there",
     }))
     .unwrap();
-    assert_eq!(model, "gpt-5.2");
+    assert_eq!(draft.model, "gpt-5.2");
     assert_eq!(
-        messages,
+        draft.messages,
         vec![msg(Role::User, "hello there")],
         "bare string input = one user message"
     );
-    assert_eq!(params, GenParams::default());
+    assert_eq!(draft.params, GenParams::default());
 
-    let (_, messages, _) = parse_responses_body(&json!({
+    let draft = parse_responses_body(&json!({
         "model": "m",
         "input": [
             {"role": "developer", "content": "sys"},
@@ -284,7 +285,7 @@ fn parse_accepts_string_input_and_developer_role() {
     }))
     .unwrap();
     assert_eq!(
-        messages,
+        draft.messages,
         vec![msg(Role::System, "sys"), msg(Role::User, "a")],
         "developer folds to system; parts without text are skipped"
     );
@@ -314,12 +315,19 @@ fn dispatch_by_protocol_kind() {
 
     // Bodies.
     assert!(
-        build_body(ProtocolKind::ChatCompletions, "m", &messages, &params)
-            .get("messages")
-            .is_some()
+        build_body(
+            ProtocolKind::ChatCompletions,
+            "m",
+            &messages,
+            &params,
+            &[],
+            None
+        )
+        .get("messages")
+        .is_some()
     );
     assert!(
-        build_body(ProtocolKind::Responses, "m", &messages, &params)
+        build_body(ProtocolKind::Responses, "m", &messages, &params, &[], None)
             .get("input")
             .is_some()
     );
@@ -335,7 +343,14 @@ fn dispatch_by_protocol_kind() {
     );
 
     // Parse-back picks the schema that matches the body.
-    let chat_body = build_body(ProtocolKind::ChatCompletions, "m", &messages, &params);
+    let chat_body = build_body(
+        ProtocolKind::ChatCompletions,
+        "m",
+        &messages,
+        &params,
+        &[],
+        None,
+    );
     assert!(parse_body(ProtocolKind::ChatCompletions, &chat_body).is_ok());
     assert!(parse_body(ProtocolKind::Responses, &chat_body).is_err());
 }
@@ -344,7 +359,8 @@ fn dispatch_by_protocol_kind() {
 fn curl_export_uses_responses_url() {
     let messages = vec![msg(Role::User, "hi")];
     let params = GenParams::default();
-    let body = serde_json::to_string(&responses_body("gpt-5.2", &messages, &params)).unwrap();
+    let body =
+        serde_json::to_string(&responses_body("gpt-5.2", &messages, &params, &[], None)).unwrap();
     let command = curl::build(
         &responses_url("https://api.openai.com"),
         &request_headers(AuthHeaderKind::default(), "sk-abc", &[]),

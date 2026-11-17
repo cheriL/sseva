@@ -16,11 +16,13 @@ use gpui_kit::component::{
     text::TextView,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use sseva::core::error::RunError;
 use sseva::core::history::TimelineRow;
 use sseva::core::metrics::MetricsAccumulator;
+use sseva::core::protocol::ToolCallRecord;
 
 use super::Workspace;
 
@@ -31,6 +33,8 @@ pub(super) struct RunView<'a> {
     pub text: &'a str,
     pub raw: &'a str,
     pub timeline: &'a [TimelineRow],
+    /// Tool calls the model made (empty records are index gaps — skipped).
+    pub tool_calls: &'a [ToolCallRecord],
     pub metrics: &'a MetricsAccumulator,
     /// One-line failure summary; renders the danger banner.
     pub error: Option<String>,
@@ -76,6 +80,7 @@ impl Workspace {
                     text: &entry.text,
                     raw: &entry.raw,
                     timeline: &entry.timeline,
+                    tool_calls: &entry.tool_calls,
                     metrics: &entry.metrics,
                     error: entry.error.clone(),
                     now_ms: 0,
@@ -93,6 +98,7 @@ impl Workspace {
                     text: &run.text,
                     raw: &run.raw,
                     timeline: &run.timeline,
+                    tool_calls: run.tool_calls.records(),
                     metrics: &run.metrics,
                     error: run.error.as_ref().map(RunError::summary),
                     now_ms: run.started.elapsed().as_millis() as u64,
@@ -204,7 +210,7 @@ impl Workspace {
             );
         }
         let content = match tab {
-            0 => Self::render_stream_view(&view, &self.stream_scroll, markdown),
+            0 => Self::render_stream_view(&view, &self.stream_scroll, markdown, cx),
             1 => Self::render_timeline_view(&view, &self.timeline_scroll),
             2 => Self::render_raw_view(&view, &self.raw_scroll, cx),
             _ => Self::render_metrics_view(&view, cx),
@@ -212,11 +218,16 @@ impl Workspace {
         pane.child(content).into_any_element()
     }
 
-    fn render_stream_view(view: &RunView, scroll: &ScrollHandle, markdown: bool) -> AnyElement {
+    fn render_stream_view(
+        view: &RunView,
+        scroll: &ScrollHandle,
+        markdown: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         // Padding on the inner child, never on the scroller: gpui counts
         // padded content in scroll_max, and residuals make
         // scroll_to_bottom shift short content up (first line clipped).
-        let content = if markdown {
+        let text = if markdown {
             // Stateless markdown facade: state is cached per element id, and a
             // text that extends the previous frame appends (stream fade); a
             // different text replaces at once. Fit-content mode sizes to the
@@ -233,6 +244,14 @@ impl Workspace {
                 .child(view.text.to_string())
                 .into_any_element()
         };
+        // Tool calls render as blocks below the text (arguments pretty-printed
+        // when the fragments assembled into valid JSON). Index-gap records
+        // (empty) never happened — skip them.
+        let calls: Vec<&ToolCallRecord> = view
+            .tool_calls
+            .iter()
+            .filter(|call| !call.name.is_empty())
+            .collect();
         div()
             .id("stream-scroll")
             .track_scroll(scroll)
@@ -240,7 +259,21 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .vertical_scrollbar(scroll)
-            .child(content)
+            .child(
+                v_flex()
+                    .w_full()
+                    .child(text)
+                    .when(!calls.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .px_4()
+                                .pb_4()
+                                .gap_2()
+                                .children(calls.into_iter().map(|call| tool_call_block(call, cx))),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
@@ -360,6 +393,9 @@ impl Workspace {
                         .child("tokens"),
                 )
             });
+        if metrics.tool_calls > 0 {
+            stats = stats.child(stat(metrics.tool_calls.to_string(), "tool calls", cx));
+        }
         if let Some(prompt) = metrics.prompt_tokens() {
             stats = stats.child(stat(fmt_tokens(prompt), "prompt tok", cx));
         }
@@ -406,6 +442,56 @@ fn no_run(cx: &Context<Workspace>) -> impl IntoElement {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child("no run yet"),
+        )
+}
+
+/// One model → tool call: name (+ id) header over the arguments, monospace.
+/// Fragments that assembled into valid JSON pretty-print; the raw text shows
+/// otherwise (mid-stream or lossy).
+fn tool_call_block(call: &ToolCallRecord, cx: &Context<Workspace>) -> Div {
+    let arguments = serde_json::from_str::<serde_json::Value>(&call.arguments)
+        .ok()
+        .and_then(|value| serde_json::to_string_pretty(&value).ok())
+        .unwrap_or_else(|| call.arguments.clone());
+    v_flex()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().secondary)
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .child(
+                    Icon::new(IconName::Wrench)
+                        .text_size(px(14.))
+                        .text_color(cx.theme().primary),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(call.name.clone()),
+                )
+                .when(!call.id.is_empty(), |header| {
+                    header.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(call.id.clone()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .px_3()
+                .pb_3()
+                .text_xs()
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(arguments),
         )
 }
 

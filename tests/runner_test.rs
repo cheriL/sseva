@@ -333,20 +333,19 @@ fn anthropic_stream_end_to_end() {
         end_chunks(stream);
     });
 
-    // Built through the real request assembly so the wire asserts above cover
-    // the header chain Send uses.
-    let request = sseva::core::request::anthropic_request(
-        &format!("http://127.0.0.1:{port}"),
-        sseva::core::request::AuthHeaderKind::XApiKey,
-        "sk-ant-x",
-        &[],
-        "claude-sonnet-4-5",
-        &[sseva::core::request::DraftMessage {
-            role: sseva::core::request::Role::User,
-            content: "hi".into(),
-        }],
-        &sseva::core::request::GenParams::default(),
-    );
+    // Built through the real request assembly (build_request — what Send
+    // uses) so the wire asserts above cover the header chain.
+    let mut doc = sseva::core::library::RequestDoc::new("anthropic");
+    doc.protocol = sseva::core::protocol::ProtocolKind::Anthropic;
+    doc.host = format!("http://127.0.0.1:{port}");
+    doc.auth = "sk-ant-x".into();
+    doc.auth_header = sseva::core::request::AuthHeaderKind::XApiKey;
+    doc.model = "claude-sonnet-4-5".into();
+    doc.messages = vec![sseva::core::request::DraftMessage {
+        role: sseva::core::request::Role::User,
+        content: "hi".into(),
+    }];
+    let request = sseva::core::request::build_request(&doc);
     let (tx, rx) = unbounded();
     let handle = spawn_run(
         request,
@@ -390,6 +389,64 @@ fn anthropic_stream_end_to_end() {
         e,
         RunnerEvent::Sse { items, .. } if items.contains(&StreamItem::Done)
     )));
+}
+
+#[test]
+fn chat_tool_stream_end_to_end() {
+    let (port, server) = serve_once(|stream| {
+        sse_head(stream);
+        write_chunk(
+            stream,
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+        );
+        write_chunk(
+            stream,
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+        );
+        write_chunk(
+            stream,
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Paris\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+        );
+        write_chunk(
+            stream,
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        );
+        write_chunk(stream, "data: [DONE]\n\n");
+        end_chunks(stream);
+    });
+
+    let (tx, rx) = unbounded();
+    let handle = spawn_run(
+        request_for(port),
+        Box::new(ChatCompletions),
+        true,
+        Arc::new(AtomicBool::new(false)),
+        tx,
+    );
+    let events = recv_until_done(&rx);
+    handle.join().unwrap();
+    server.join().unwrap();
+
+    // Tool items flow through the runner pipeline like any other decode.
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RunnerEvent::Sse { items, .. } if items.contains(&StreamItem::ToolStart {
+            index: 0,
+            id: "call_1".into(),
+            name: "get_weather".into(),
+        })
+    )));
+    let fragments: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunnerEvent::Sse { items, .. } => items.iter().find_map(|i| match i {
+                StreamItem::ToolArgs { index: 0, fragment } => Some(fragment.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fragments, ["{\"city\":", "\"Paris\"}"]);
 }
 
 #[test]

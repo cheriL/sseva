@@ -59,21 +59,49 @@ impl Protocol for Anthropic {
             .and_then(Value::as_str)
             .or(event.event.as_deref());
         match kind {
-            Some("content_block_delta") => {
-                // text deltas render; input_json_delta (tool args) is item-2
-                // territory — visible in Timeline/Raw until then.
-                match value.pointer("/delta/type").and_then(Value::as_str) {
-                    Some("text_delta") => {
-                        match value.pointer("/delta/text").and_then(Value::as_str) {
-                            Some(text) if !text.is_empty() => {
-                                vec![StreamItem::Delta(text.to_string())]
-                            }
-                            _ => vec![StreamItem::Ignored],
-                        }
-                    }
+            Some("content_block_start") => {
+                // A tool_use block opens a tool call (its `input` object
+                // streams in as input_json_delta fragments).
+                match value.pointer("/content_block/type").and_then(Value::as_str) {
+                    Some("tool_use") => vec![StreamItem::ToolStart {
+                        index: value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        id: value
+                            .pointer("/content_block/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        name: value
+                            .pointer("/content_block/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    }],
                     _ => vec![StreamItem::Ignored],
                 }
             }
+            Some("content_block_delta") => match value
+                .pointer("/delta/type")
+                .and_then(Value::as_str)
+            {
+                Some("text_delta") => match value.pointer("/delta/text").and_then(Value::as_str) {
+                    Some(text) if !text.is_empty() => {
+                        vec![StreamItem::Delta(text.to_string())]
+                    }
+                    _ => vec![StreamItem::Ignored],
+                },
+                // Tool-argument fragments (the assembled JSON lands in the
+                // Stream view's tool-call blocks).
+                Some("input_json_delta") => {
+                    match value.pointer("/delta/partial_json").and_then(Value::as_str) {
+                        Some(fragment) if !fragment.is_empty() => vec![StreamItem::ToolArgs {
+                            index: value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+                            fragment: fragment.to_string(),
+                        }],
+                        _ => vec![StreamItem::Ignored],
+                    }
+                }
+                _ => vec![StreamItem::Ignored],
+            },
             // Input tokens are known up front — report that side early so
             // live Metrics shows exact prompt tokens while streaming (the
             // start's `output_tokens: 1` is a placeholder, not a count).
@@ -97,15 +125,16 @@ impl Protocol for Anthropic {
                 vec![StreamItem::Failed(message.to_string())]
             }
             Some("message") => decode_non_stream(&value),
-            // Structural events (ping, content_block_start/stop, tool_use
-            // blocks, …) stay visible in Timeline/Raw but render nothing.
+            // Structural events (ping, content_block_stop, text block
+            // starts, …) stay visible in Timeline/Raw but render nothing.
             Some(_) => vec![StreamItem::Ignored],
             None => vec![StreamItem::Ignored],
         }
     }
 }
 
-/// Non-streaming response body: concat `content[]` text blocks + usage.
+/// Non-streaming response body: concat `content[]` text blocks, `tool_use`
+/// blocks as complete tool calls, + usage.
 fn decode_non_stream(value: &Value) -> Vec<StreamItem> {
     if value.pointer("/error/message").is_some() {
         let message = value
@@ -116,20 +145,45 @@ fn decode_non_stream(value: &Value) -> Vec<StreamItem> {
     }
     let mut items = Vec::new();
     let mut text = String::new();
-    for block in value
+    for (index, block) in value
         .get("content")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .enumerate()
     {
-        if block.get("type").and_then(Value::as_str) == Some("text")
-            && let Some(chunk) = block.get("text").and_then(Value::as_str)
-        {
-            text.push_str(chunk);
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(chunk) = block.get("text").and_then(Value::as_str) {
+                    text.push_str(chunk);
+                }
+            }
+            Some("tool_use") => {
+                items.push(StreamItem::ToolStart {
+                    index,
+                    id: block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+                if let Some(input) = block.get("input").filter(|i| !i.is_null()) {
+                    items.push(StreamItem::ToolArgs {
+                        index,
+                        fragment: input.to_string(),
+                    });
+                }
+            }
+            _ => {}
         }
     }
     if !text.is_empty() {
-        items.push(StreamItem::Delta(text));
+        items.insert(0, StreamItem::Delta(text));
     }
     if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
         items.push(StreamItem::Usage {

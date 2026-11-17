@@ -10,8 +10,8 @@ use sseva::core::protocol::StreamItem;
 use sseva::core::protocol::messages::Anthropic;
 use sseva::core::request::{
     ANTHROPIC_VERSION, AuthHeaderKind, DraftMessage, GenParams, Role, anthropic_body,
-    anthropic_headers, anthropic_request, anthropic_url, build_body, build_url,
-    parse_anthropic_body, parse_body,
+    anthropic_headers, anthropic_url, build_body, build_request, build_url, parse_anthropic_body,
+    parse_body,
 };
 use sseva::core::sse::SseEvent;
 
@@ -52,13 +52,40 @@ fn text_delta_decodes() {
         vec![StreamItem::Ignored]
     );
 
-    // Tool-argument JSON deltas render nothing (tool views are a later item).
+    // Tool-argument JSON fragments decode as ToolArgs for the assembler.
     assert_eq!(
         decoder.decode(&typed_event(
             "content_block_delta",
             json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"city\":"}}),
         )),
+        vec![StreamItem::ToolArgs {
+            index: 1,
+            fragment: "{\"city\":".into(),
+        }]
+    );
+    // Empty fragments are nothing.
+    assert_eq!(
+        decoder.decode(&typed_event(
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}),
+        )),
         vec![StreamItem::Ignored]
+    );
+}
+
+#[test]
+fn tool_use_block_decodes() {
+    let decoder = Anthropic::default();
+    assert_eq!(
+        decoder.decode(&typed_event(
+            "content_block_start",
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather"}}),
+        )),
+        vec![StreamItem::ToolStart {
+            index: 1,
+            id: "toolu_1".into(),
+            name: "get_weather".into(),
+        }]
     );
 }
 
@@ -140,10 +167,6 @@ fn structural_events_are_ignored() {
             "content_block_stop",
             json!({"type":"content_block_stop","index":0}),
         ),
-        (
-            "content_block_start",
-            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather"}}),
-        ),
     ] {
         assert_eq!(
             decoder.decode(&typed_event(name, data)),
@@ -162,7 +185,7 @@ fn non_stream_body_assembles_text_and_usage() {
         "content": [
             {"type":"text","text":"The capital of France is "},
             {"type":"text","text":"Paris."},
-            {"type":"tool_use","id":"toolu_1","name":"get_weather","input":{}}
+            {"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Paris"}}
         ],
         "stop_reason": "end_turn",
         "usage": {"input_tokens": 12, "output_tokens": 6}
@@ -171,6 +194,15 @@ fn non_stream_body_assembles_text_and_usage() {
         Anthropic::default().decode(&data_event(&body.to_string())),
         vec![
             StreamItem::Delta("The capital of France is Paris.".into()),
+            StreamItem::ToolStart {
+                index: 2,
+                id: "toolu_1".into(),
+                name: "get_weather".into(),
+            },
+            StreamItem::ToolArgs {
+                index: 2,
+                fragment: "{\"city\":\"Paris\"}".into(),
+            },
             StreamItem::Usage {
                 prompt_tokens: Some(12),
                 completion_tokens: Some(6),
@@ -218,6 +250,7 @@ fn body_lifts_system_and_maps_params() {
             msg(Role::System, "stay brief"),
         ],
         &params,
+        &[],
     );
     assert_eq!(body["model"], "claude-sonnet-4-5");
     // System messages lift into the top-level param (joined), never inline.
@@ -244,6 +277,7 @@ fn body_without_system_or_optionals_is_minimal() {
             stream: false,
             ..GenParams::default()
         },
+        &[],
     );
     assert_eq!(body["max_tokens"], 4096);
     assert_eq!(body["stream"], false);
@@ -317,17 +351,16 @@ fn parse_roundtrip() {
         msg(Role::User, "hi"),
         msg(Role::Assistant, "hello"),
     ];
-    let body = anthropic_body("claude-sonnet-4-5", &messages, &params);
-    let (model, back_messages, back_params) =
-        parse_anthropic_body(&body).expect("round-trip parses");
-    assert_eq!(model, "claude-sonnet-4-5");
-    assert_eq!(back_messages, messages);
-    assert_eq!(back_params, params);
+    let body = anthropic_body("claude-sonnet-4-5", &messages, &params, &[]);
+    let draft = parse_anthropic_body(&body).expect("round-trip parses");
+    assert_eq!(draft.model, "claude-sonnet-4-5");
+    assert_eq!(draft.messages, messages);
+    assert_eq!(draft.params, params);
 }
 
 #[test]
 fn parse_accepts_block_content_and_stray_system() {
-    let (model, messages, params) = parse_anthropic_body(&json!({
+    let draft = parse_anthropic_body(&json!({
         "model": "claude-sonnet-4-5",
         "system": [{"type":"text","text":"be brief"}],
         "messages": [
@@ -341,19 +374,19 @@ fn parse_accepts_block_content_and_stray_system() {
         "max_tokens": 1024,
     }))
     .unwrap();
-    assert_eq!(model, "claude-sonnet-4-5");
+    assert_eq!(draft.model, "claude-sonnet-4-5");
     // System param + stray system message fold into the leading system
     // message; block arrays join their text blocks (tool_result skipped).
     assert_eq!(
-        messages,
+        draft.messages,
         vec![
             msg(Role::System, "be brief\n\nstray system"),
             msg(Role::User, "what's the weather"),
             msg(Role::Assistant, "let me check"),
         ]
     );
-    assert_eq!(params.max_tokens, Some(1024));
-    assert!(params.stream); // GenParams default
+    assert_eq!(draft.params.max_tokens, Some(1024));
+    assert!(draft.params.stream); // GenParams default
 }
 
 #[test]
@@ -379,17 +412,17 @@ fn parse_errors() {
 fn dispatch_by_protocol_kind() {
     let messages = vec![msg(Role::User, "hi")];
     let params = GenParams::default();
-    let body = build_body(ProtocolKind::Anthropic, "m", &messages, &params);
+    let body = build_body(ProtocolKind::Anthropic, "m", &messages, &params, &[], None);
     assert!(body.get("system").is_none()); // no system message to lift
     assert_eq!(body["max_tokens"], 4096);
     assert_eq!(
         build_url(ProtocolKind::Anthropic, "https://x.example"),
         "https://x.example/v1/messages"
     );
-    let (model, back, back_params) = parse_body(ProtocolKind::Anthropic, &body).unwrap();
-    assert_eq!(model, "m");
-    assert_eq!(back, messages);
-    assert_eq!(back_params.max_tokens, Some(4096));
+    let draft = parse_body(ProtocolKind::Anthropic, &body).unwrap();
+    assert_eq!(draft.model, "m");
+    assert_eq!(draft.messages, messages);
+    assert_eq!(draft.params.max_tokens, Some(4096));
     // The Responses schema (typed `input`) rejects an anthropic body. (The
     // chat schema is a subset here — `messages` parses under both.)
     assert!(parse_body(ProtocolKind::Responses, &body).is_err());
@@ -397,15 +430,16 @@ fn dispatch_by_protocol_kind() {
 
 #[test]
 fn curl_export_uses_messages_url_and_version_header() {
-    let built = anthropic_request(
-        "https://api.anthropic.com",
-        AuthHeaderKind::XApiKey,
-        "sk-ant-1",
-        &[],
-        "claude-sonnet-4-5",
-        &[msg(Role::User, "hi")],
-        &GenParams::default(),
-    );
+    // Through the real Send chain (build_request) so the asserts cover the
+    // header assembly the app uses.
+    let mut doc = sseva::core::library::RequestDoc::new("anthropic");
+    doc.protocol = ProtocolKind::Anthropic;
+    doc.host = "https://api.anthropic.com".into();
+    doc.auth = "sk-ant-1".into();
+    doc.auth_header = AuthHeaderKind::XApiKey;
+    doc.model = "claude-sonnet-4-5".into();
+    doc.messages = vec![msg(Role::User, "hi")];
+    let built = build_request(&doc);
     assert_eq!(built.url, "https://api.anthropic.com/v1/messages");
     let command = curl::build(&built.url, &built.headers, &built.body);
     assert!(command.starts_with("curl -N -X POST https://api.anthropic.com/v1/messages"));

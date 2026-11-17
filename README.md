@@ -17,6 +17,13 @@ timeline, tokens/s, and usage.
   headers with a built-in auth-header row (`Authorization: Bearer` by
   default; `x-api-key` / `api-key` for Anthropic-style providers) — or edit
   the raw JSON directly and parse it back into the form.
+- **Tools & structured outputs**: define tools (name, description, JSON
+  Schema) in the Tools tab — sent on the wire in each protocol's shape. The
+  Schema tab configures structured outputs (`response_format` /
+  `text.format`; no Anthropic equivalent, so the tab hides there). When the
+  model calls a tool, the Stream view shows the assembled call (name, id,
+  pretty-printed arguments), the Timeline marks the fragments, and Metrics
+  counts the calls.
 - **Model list**: fetch `GET {host}/v1/models` and pick the model from a
   dropdown, or type it free-form.
 - **Toasts**: failed interactions (model fetch, send errors) pop a red toast,
@@ -67,6 +74,7 @@ A mock SSE server ships in `scripts/`:
 python3 -I scripts/mock_sse.py --port 8787 --delay-ms 120 --chunks 40            # chat completions
 python3 -I scripts/mock_sse.py --port 8787 --api responses --delay-ms 120        # responses typed events
 python3 -I scripts/mock_sse.py --port 8787 --api anthropic --delay-ms 120        # anthropic typed events
+python3 -I scripts/mock_sse.py --port 8787 --api chat --tools --delay-ms 120    # any --api + a streamed tool call
 ```
 
 Then in sseva: create a request, set the host to the `localhost:8787` preset,

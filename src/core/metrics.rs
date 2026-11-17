@@ -31,6 +31,8 @@ pub struct MetricsAccumulator {
     pub chunk_count: u64,
     pub chars: usize,
     pub usage: Option<Usage>,
+    /// Tool calls the model started (ToolStart items).
+    pub tool_calls: u64,
     /// Elapsed ms at each received data event (first `MARK_CAP` kept).
     pub chunk_marks: Vec<u64>,
 }
@@ -41,6 +43,10 @@ impl MetricsAccumulator {
         if self.chunk_marks.len() < MARK_CAP {
             self.chunk_marks.push(now_ms);
         }
+    }
+
+    pub fn note_tool_call(&mut self) {
+        self.tool_calls += 1;
     }
 
     /// Inter-chunk intervals for the Metrics chart: the first mark as-is
