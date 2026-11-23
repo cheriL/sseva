@@ -24,6 +24,10 @@ timeline, tokens/s, and usage.
   model calls a tool, the Stream view shows the assembled call (name, id,
   pretty-printed arguments), the Timeline marks the fragments, and Metrics
   counts the calls.
+- **Prompt library**: save reusable prompts (a bookmark button on every
+  message captures its text) in the sidebar's Prompts section; click one to
+  insert it as a new user message of the selected request. A prompt is just
+  text — its name derives from the first line.
 - **Model list**: fetch `GET {host}/v1/models` and pick the model from a
   dropdown, or type it free-form.
 - **Toasts**: failed interactions (model fetch, send errors) pop a red toast,
@@ -85,7 +89,8 @@ pick the matching path (`/v1/chat/completions`, `/v1/responses`, or
 
 Everything lives under the OS app-data dir (e.g.
 `~/Library/Application Support/sseva/`): `settings.json` (theme, split
-positions), `library.json` (request library), `history.jsonl` (runs).
+positions), `library.json` (request library), `prompts.json` (prompt
+library), `history.jsonl` (runs).
 
 ## License
 

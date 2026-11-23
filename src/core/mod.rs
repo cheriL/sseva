@@ -5,6 +5,7 @@ pub mod library;
 pub mod metrics;
 pub mod paths;
 pub mod presets;
+pub mod prompts;
 pub mod protocol;
 pub mod request;
 pub mod runner;

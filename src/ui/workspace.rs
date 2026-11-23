@@ -16,7 +16,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Placement, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{EditorState, Input, InputEvent, InputState, TextareaState},
+    input::{EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     notification::Notification,
     resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
@@ -28,11 +28,14 @@ use sseva::core::error::RunError;
 use sseva::core::history::{HistoryEntry, HistoryStatus, HistoryStore, TimelineRow};
 use sseva::core::library::{Folder, Library, RequestDoc, new_id};
 use sseva::core::metrics::{MetricsAccumulator, Usage};
+use sseva::core::prompts::PromptStore;
 use sseva::core::protocol::chat::ChatCompletions;
 use sseva::core::protocol::messages::Anthropic;
 use sseva::core::protocol::responses::Responses;
 use sseva::core::protocol::{Protocol, ProtocolKind, StreamItem, ToolCalls};
-use sseva::core::request::{AuthHeaderKind, build_request, doc_headers, models_url};
+use sseva::core::request::{
+    AuthHeaderKind, DraftMessage, Role, build_request, doc_headers, models_url,
+};
 use sseva::core::runner::{self, RunnerEvent, spawn_run};
 use sseva::core::settings::{Settings, ThemeChoice};
 
@@ -43,6 +46,8 @@ gpui_kit::actions!(sseva, [SendRequest]);
 // toast instead of stacking (repeated fetches / failures keep one slot each).
 struct ModelFetchNotice;
 struct RunFailureNotice;
+struct PromptInsertNotice;
+struct PromptSaveNotice;
 
 /// Request-pane tabs. Schema has no Anthropic equivalent, so it is only
 /// offered on the other protocols (see [`RequestTab::visible`]).
@@ -200,7 +205,8 @@ fn timeline_text(event_name: Option<&str>, delta: Option<&str>, data: &str, done
 pub struct Workspace {
     pub(crate) request_tab: RequestTab,
     pub(crate) response_tab: usize,
-    /// Sidebar section shown behind the icon tab strip (0 requests, 1 history).
+    /// Sidebar section shown behind the icon tab strip (0 requests, 1 history,
+    /// 2 prompts).
     pub(crate) sidebar_tab: usize,
     /// Stream view renders markdown (TextView) vs plain text.
     pub(crate) stream_markdown: bool,
@@ -242,6 +248,12 @@ pub struct Workspace {
     /// History entry shown read-only in the response pane (cleared by any
     /// new run or doc selection).
     pub(crate) selected_history: Option<String>,
+    /// Reusable prompts (sidebar Prompts section, prompts.json).
+    pub(crate) prompts: PromptStore,
+    /// Prompt whose inline text editor is open in the sidebar.
+    pub(crate) expanded_prompt: Option<String>,
+    /// Editor for the expanded prompt (id-aligned so stale rows never write).
+    pub(crate) prompt_editor: Option<(String, Entity<TextareaState>)>,
     stream_scroll: ScrollHandle,
     raw_scroll: ScrollHandle,
     timeline_scroll: UniformListScrollHandle,
@@ -397,6 +409,9 @@ impl Workspace {
             run: None,
             history: HistoryStore::load(),
             selected_history: None,
+            prompts: PromptStore::load(),
+            expanded_prompt: None,
+            prompt_editor: None,
             stream_scroll: ScrollHandle::new(),
             raw_scroll: ScrollHandle::new(),
             timeline_scroll: UniformListScrollHandle::new(),
@@ -690,6 +705,130 @@ impl Workspace {
             self.library.save();
         }
         cx.notify();
+    }
+
+    // ---- prompt library ---------------------------------------------------
+
+    /// New prompt: an empty entry with its inline editor open and focused —
+    /// the name derives from the first line as you type.
+    fn new_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.prompts.insert_from_text("");
+        self.prompts.save();
+        self.expand_prompt(&id, window, cx);
+        if let Some((_, editor)) = self.prompt_editor.as_ref() {
+            editor.clone().update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Toggle a prompt's inline editor (the sidebar's editing surface — the
+    /// column is resizable for longer prompts).
+    fn expand_prompt(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.expanded_prompt.as_deref() == Some(id) {
+            self.expanded_prompt = None;
+            self.prompt_editor = None;
+        } else {
+            let text = self
+                .prompts
+                .get(id)
+                .map(|p| p.text.clone())
+                .unwrap_or_default();
+            let editor = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 10)
+                    .default_value(text)
+            });
+            cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.apply_prompt_edits(cx);
+                }
+            })
+            .detach();
+            self.expanded_prompt = Some(id.to_string());
+            self.prompt_editor = Some((id.to_string(), editor));
+        }
+        cx.notify();
+    }
+
+    /// Inline-editor write-through (text capped by the store).
+    fn apply_prompt_edits(&mut self, cx: &Context<Self>) {
+        let Some((id, editor)) = self.prompt_editor.as_ref() else {
+            return;
+        };
+        let text = editor.read(cx).value().to_string();
+        self.prompts.set_text(id, &text);
+        self.prompts.save();
+    }
+
+    /// Insert a prompt as a new user message of the selected doc and land in
+    /// its editor (the visible result is the feedback — no toast on success).
+    fn insert_prompt(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.prompts.get(id).map(|p| p.text.clone()) else {
+            return;
+        };
+        let Some((fid, did)) = self.selected.clone() else {
+            window.push_notification(
+                Notification::error("select a request first").id::<PromptInsertNotice>(),
+                cx,
+            );
+            return;
+        };
+        if let Some(doc) = self.library.doc_mut(&fid, &did) {
+            doc.messages.push(DraftMessage {
+                role: Role::User,
+                content: text,
+            });
+            self.library.save();
+        }
+        // set_request_tab early-returns when already there; rows must sync
+        // either way before the new one can be focused.
+        if self.request_tab == RequestTab::Messages {
+            self.sync_message_rows(window, cx);
+        } else {
+            self.set_request_tab(RequestTab::Messages, window, cx);
+        }
+        if let Some(last) = self.message_rows.last() {
+            last.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Capture a message's content as a prompt (the Messages tab's bookmark
+    /// button). Empty messages never ride — the button renders disabled.
+    pub(crate) fn save_message_as_prompt(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(content) = self
+            .selected_doc()
+            .and_then(|doc| doc.messages.get(index))
+            .map(|message| message.content.clone())
+        else {
+            return;
+        };
+        if content.trim().is_empty() {
+            return;
+        }
+        self.prompts.insert_from_text(&content);
+        self.prompts.save();
+        window.push_notification(
+            Notification::success("saved to prompts").id::<PromptSaveNotice>(),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn delete_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.prompts.delete(id) {
+            if self.expanded_prompt.as_deref() == Some(id) {
+                self.expanded_prompt = None;
+                self.prompt_editor = None;
+            }
+            self.prompts.save();
+            cx.notify();
+        }
     }
 
     // ---- run state machine ------------------------------------------------
@@ -1256,6 +1395,135 @@ impl Workspace {
             }))
     }
 
+    /// One prompt row: quote glyph + derived name; clicking the label inserts
+    /// it as a user message, the pen toggles the inline editor, trash removes.
+    /// (The label is a separate click target so the button clicks never leak
+    /// into the insert handler — same as folder/doc rows.)
+    fn sidebar_prompt_row(
+        &mut self,
+        prompt: &sseva::core::prompts::Prompt,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = prompt.id.clone();
+        let expanded = self.expanded_prompt.as_deref() == Some(id.as_str());
+        let name = sseva::core::prompts::name_from_text(&prompt.text);
+
+        let insert_id = id.clone();
+        let label = h_flex()
+            .id(SharedString::from(format!("prompt-label-{}", id)))
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .child(
+                Icon::new(IconName::Quote)
+                    .text_size(px(12.))
+                    .flex_shrink_0()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.insert_prompt(&insert_id, window, cx);
+            }));
+
+        let row = h_flex()
+            .id(SharedString::from(format!("prompt-row-{}", id)))
+            .items_center()
+            .gap_1()
+            .mx_2()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .text_color(cx.theme().muted_foreground)
+            .hover(|style| style.bg(cx.theme().secondary))
+            .child(label)
+            .child({
+                let id = id.clone();
+                Button::new(SharedString::from(format!("prompt-edit-{}", id)))
+                    .ghost()
+                    .xsmall()
+                    .icon(if expanded {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::PenLine
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.expand_prompt(&id, window, cx);
+                    }))
+            })
+            .child({
+                let id = id.clone();
+                Button::new(SharedString::from(format!("prompt-del-{}", id)))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Trash)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.delete_prompt(&id, cx);
+                    }))
+            });
+
+        // The expanded prompt's inline editor sits under its row.
+        if expanded
+            && let Some((editor_id, editor)) = self.prompt_editor.as_ref()
+            && editor_id == &id
+        {
+            return v_flex()
+                .child(row)
+                .child(
+                    h_flex()
+                        .mx_2()
+                        .mt_1()
+                        .mb_2()
+                        .px_2()
+                        .pl_6()
+                        .child(Textarea::new(editor).flex_1().min_w_0()),
+                )
+                .into_any_element();
+        }
+        row.into_any_element()
+    }
+
+    /// Prompts section: reusable snippets (click = insert into the selected
+    /// request; the pen opens the inline editor).
+    fn render_prompts_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut section = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .pt_4()
+                    .pb_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("PROMPTS"),
+                    )
+                    .child(
+                        Button::new("new-prompt")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_prompt(window, cx);
+                            })),
+                    ),
+            );
+        let prompts = self.prompts.prompts.clone();
+        for prompt in &prompts {
+            section = section.child(self.sidebar_prompt_row(prompt, cx));
+        }
+        section
+    }
+
     /// One square icon tab of the sidebar strip; the tooltip carries the name.
     fn sidebar_tab_button(
         &self,
@@ -1372,11 +1640,18 @@ impl Workspace {
                 0,
                 cx,
             ))
-            .child(self.sidebar_tab_button("sidebar-history", IconName::Clock, "History", 1, cx));
-        let content = if self.sidebar_tab == 0 {
-            self.render_requests_section(cx).into_any_element()
-        } else {
-            self.render_history_section(cx).into_any_element()
+            .child(self.sidebar_tab_button("sidebar-history", IconName::Clock, "History", 1, cx))
+            .child(self.sidebar_tab_button(
+                "sidebar-prompts",
+                IconName::BookOpenText,
+                "Prompts",
+                2,
+                cx,
+            ));
+        let content = match self.sidebar_tab {
+            0 => self.render_requests_section(cx).into_any_element(),
+            1 => self.render_history_section(cx).into_any_element(),
+            _ => self.render_prompts_section(cx).into_any_element(),
         };
         h_flex()
             .h_full()

@@ -986,6 +986,18 @@ impl Workspace {
                                     })),
                             )
                             .child(
+                                // Capture this message's text as a prompt
+                                // (sidebar Prompts section).
+                                Button::new(SharedString::from(format!("msg-prompt-{i}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::BookmarkPlus)
+                                    .disabled(message.content.trim().is_empty())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save_message_as_prompt(i, window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new(SharedString::from(format!("msg-del-{i}")))
                                     .ghost()
                                     .xsmall()
