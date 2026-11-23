@@ -28,6 +28,11 @@ timeline, tokens/s, and usage.
   message captures its text) in the sidebar's Prompts section; click one to
   insert it as a new user message of the selected request. A prompt is just
   text — its name derives from the first line.
+- **Connection settings**: the status-bar gear opens proxy / timeout / CA
+  bundle — global for every request (and the cURL export carries
+  `--proxy` / `--cacert`). Proxies: `http(s)://` and `socks5://`; the CA
+  bundle follows curl `--cacert` semantics (it replaces the built-in roots,
+  so a MITM CA and any roots you still need go in one PEM file).
 - **Model list**: fetch `GET {host}/v1/models` and pick the model from a
   dropdown, or type it free-form.
 - **Toasts**: failed interactions (model fetch, send errors) pop a red toast,
@@ -89,8 +94,8 @@ pick the matching path (`/v1/chat/completions`, `/v1/responses`, or
 
 Everything lives under the OS app-data dir (e.g.
 `~/Library/Application Support/sseva/`): `settings.json` (theme, split
-positions), `library.json` (request library), `prompts.json` (prompt
-library), `history.jsonl` (runs).
+positions, connection settings), `library.json` (request library),
+`prompts.json` (prompt library), `history.jsonl` (runs).
 
 ## License
 

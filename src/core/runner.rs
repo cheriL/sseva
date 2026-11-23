@@ -41,8 +41,93 @@ pub enum RunnerEvent {
     Failed(RunError),
 }
 
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// Connection settings shared by every request sseva makes (Send and the
+/// models fetch). Mirrors the status-bar gear popover; lives here so the
+/// transport layer owns its own config shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnConfig {
+    /// Proxy URL ("" = direct) — `http://`, `https://`, `socks5://`, …
+    pub proxy: String,
+    /// Connect + per-read timeout in seconds (streams stay unbounded overall).
+    pub timeout_secs: u32,
+    /// PEM bundle path ("" = built-in roots; curl `--cacert` semantics).
+    pub ca_path: String,
+}
+
+impl Default for ConnConfig {
+    fn default() -> Self {
+        Self {
+            proxy: String::new(),
+            timeout_secs: 60,
+            ca_path: String::new(),
+        }
+    }
+}
+
+/// First configuration error in the connection settings, if any — the popover
+/// shows it inline and the run fails with it, so a typo never silently goes
+/// direct.
+pub fn conn_error(conn: &ConnConfig) -> Option<String> {
+    let proxy = conn.proxy.trim();
+    if !proxy.is_empty()
+        && let Err(error) = ureq::Proxy::new(proxy)
+    {
+        return Some(format!("proxy: {error}"));
+    }
+    let ca_path = conn.ca_path.trim();
+    if !ca_path.is_empty() {
+        match std::fs::read(ca_path) {
+            Err(error) => return Some(format!("CA bundle {ca_path}: {error}")),
+            Ok(pem) if pem_certs(&pem).next().is_none() => {
+                return Some(format!("CA bundle {ca_path}: no PEM certificate found"));
+            }
+            Ok(_) => {}
+        }
+    }
+    None
+}
+
+/// Every parseable certificate in a PEM bundle (private keys etc. are skipped).
+fn pem_certs(pem: &[u8]) -> impl Iterator<Item = ureq::tls::Certificate<'static>> + '_ {
+    ureq::tls::parse_pem(pem).filter_map(|item| match item {
+        Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
+        _ => None,
+    })
+}
+
+/// One agent per run is fine — runs are interactive, not pooled. Invalid
+/// settings fail loudly (never a silent direct connection).
+fn agent_for(conn: &ConnConfig) -> Result<ureq::Agent, String> {
+    if let Some(error) = conn_error(conn) {
+        return Err(error);
+    }
+    let timeout = Duration::from_secs(conn.timeout_secs.max(1) as u64);
+    let mut builder = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(timeout))
+        .timeout_per_read(Some(timeout));
+    let proxy = conn.proxy.trim();
+    if !proxy.is_empty() {
+        // conn_error already validated the URL.
+        builder = builder.proxy(Some(ureq::Proxy::new(proxy).expect("validated proxy")));
+    }
+    let ca_path = conn.ca_path.trim();
+    if !ca_path.is_empty()
+        && let Ok(pem) = std::fs::read(ca_path)
+    {
+        let certs: Vec<_> = pem_certs(&pem).collect();
+        if !certs.is_empty() {
+            builder = builder.tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
+                    .build(),
+            );
+        }
+    }
+    Ok(builder.build().new_agent())
+}
 
 /// Spawn the worker thread for one run. Returns the thread handle (the thread
 /// always ends on its own; the handle is for tests).
@@ -50,13 +135,22 @@ pub fn spawn_run(
     request: BuiltRequest,
     protocol: Box<dyn Protocol>,
     stream: bool,
+    conn: ConnConfig,
     cancel: Arc<AtomicBool>,
     tx: Sender<RunnerEvent>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let start = Instant::now();
         let elapsed = || start.elapsed().as_millis() as u64;
-        run(&request, protocol.as_ref(), stream, &cancel, &tx, elapsed);
+        run(
+            &request,
+            protocol.as_ref(),
+            stream,
+            &conn,
+            &cancel,
+            &tx,
+            elapsed,
+        );
     })
 }
 
@@ -64,16 +158,18 @@ fn run(
     request: &BuiltRequest,
     protocol: &dyn Protocol,
     stream: bool,
+    conn: &ConnConfig,
     cancel: &AtomicBool,
     tx: &Sender<RunnerEvent>,
     elapsed: impl Fn() -> u64,
 ) {
-    // No tokio: one agent per run is fine — runs are interactive, not pooled.
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_per_read(Some(READ_TIMEOUT))
-        .build()
-        .new_agent();
+    let agent = match agent_for(conn) {
+        Ok(agent) => agent,
+        Err(error) => {
+            send_failed(tx, RunError::Transport(error));
+            return;
+        }
+    };
     let mut builder = agent.post(&request.url);
     for (key, value) in &request.headers {
         builder = builder.header(key, value);
@@ -166,12 +262,12 @@ fn run(
 
 /// One-shot GET of the model list (the connection row's fetch button).
 /// Blocking — run it on a background thread/executor, not the UI thread.
-pub fn fetch_models(url: &str, headers: &[(String, String)]) -> Result<Vec<String>, String> {
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_per_read(Some(READ_TIMEOUT))
-        .build()
-        .new_agent();
+pub fn fetch_models(
+    url: &str,
+    headers: &[(String, String)],
+    conn: &ConnConfig,
+) -> Result<Vec<String>, String> {
+    let agent = agent_for(conn)?;
     let mut builder = agent.get(url);
     for (key, value) in headers {
         builder = builder.header(key, value);
@@ -220,4 +316,72 @@ fn send_event(
 
 fn send_failed(tx: &Sender<RunnerEvent>, error: RunError) {
     let _ = tx.send_blocking(RunnerEvent::Failed(error));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conn_error_validates_proxy_and_ca() {
+        // Direct + defaults: clean.
+        assert_eq!(conn_error(&ConnConfig::default()), None);
+        // Proxy schemes Proxy::new accepts (socks needs the ureq feature).
+        for proxy in ["http://127.0.0.1:7890", "socks5://h:1080", "localhost"] {
+            assert_eq!(
+                conn_error(&ConnConfig {
+                    proxy: proxy.into(),
+                    ..ConnConfig::default()
+                }),
+                None,
+                "{proxy}"
+            );
+        }
+        // No authority part → invalid.
+        let error = conn_error(&ConnConfig {
+            proxy: "http://".into(),
+            ..ConnConfig::default()
+        })
+        .unwrap();
+        assert!(error.starts_with("proxy:"), "{error}");
+
+        // Missing CA file.
+        let error = conn_error(&ConnConfig {
+            ca_path: "/nonexistent/sseva-ca.pem".into(),
+            ..ConnConfig::default()
+        })
+        .unwrap();
+        assert!(error.starts_with("CA bundle"), "{error}");
+    }
+
+    #[test]
+    fn conn_error_reads_pem_bundles() {
+        let path = std::env::temp_dir().join(format!("sseva-ca-{}.pem", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let error = conn_error(&ConnConfig {
+            ca_path: path.to_string_lossy().into_owned(),
+            ..ConnConfig::default()
+        })
+        .unwrap();
+        assert!(error.contains("no PEM certificate"), "{error}");
+
+        // A bundle with two certificate blocks parses as two certs (DER
+        // validity is the TLS provider's job at handshake time).
+        let pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n\
+                   -----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n";
+        std::fs::write(&path, pem).unwrap();
+        assert_eq!(
+            conn_error(&ConnConfig {
+                ca_path: path.to_string_lossy().into_owned(),
+                ..ConnConfig::default()
+            }),
+            None
+        );
+        assert_eq!(pem_certs(pem.as_bytes()).count(), 2);
+        // Private-key blocks are skipped, not counted.
+        let with_key =
+            format!("{pem}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n");
+        assert_eq!(pem_certs(with_key.as_bytes()).count(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -18,6 +18,7 @@ use gpui_kit::component::{
     h_flex,
     input::{EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     notification::Notification,
+    popover::Popover,
     resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
     v_flex,
@@ -36,7 +37,7 @@ use sseva::core::protocol::{Protocol, ProtocolKind, StreamItem, ToolCalls};
 use sseva::core::request::{
     AuthHeaderKind, DraftMessage, Role, build_request, doc_headers, models_url,
 };
-use sseva::core::runner::{self, RunnerEvent, spawn_run};
+use sseva::core::runner::{self, ConnConfig, RunnerEvent, spawn_run};
 use sseva::core::settings::{Settings, ThemeChoice};
 
 // ⌘R / ctrl-R: send the selected request again.
@@ -239,6 +240,10 @@ pub struct Workspace {
     pub(crate) raw_json_error: Option<String>,
     /// True for ~1.2s after Copy-as-cURL (icon flash feedback).
     pub(crate) copied_curl: bool,
+    // Connection settings inputs (status-bar gear popover; always alive).
+    pub(crate) proxy_input: Entity<InputState>,
+    pub(crate) timeout_input: Entity<InputState>,
+    pub(crate) ca_input: Entity<InputState>,
     /// Models from the last /v1/models fetch (connection-row model dropdown).
     pub(crate) model_options: Vec<String>,
     /// Current/last run (Send starts one; Stop cancels).
@@ -370,6 +375,39 @@ impl Workspace {
         })
         .detach();
 
+        // Connection settings (status-bar gear popover) — global, not per doc.
+        // `settings` moves into the struct below, so the defaults are read here.
+        let (default_proxy, default_timeout, default_ca) = (
+            settings.proxy.clone(),
+            settings.timeout_secs,
+            settings.ca_path.clone(),
+        );
+        let proxy_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://127.0.0.1:7890")
+                .default_value(default_proxy)
+        });
+        let timeout_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("60")
+                .default_value(default_timeout.to_string())
+                .validate(request_pane::valid_u64)
+        });
+        let ca_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("/path/to/ca-bundle.pem")
+                .default_value(default_ca)
+        });
+        for input in [&proxy_input, &timeout_input, &ca_input] {
+            cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && this.apply_conn_settings(cx) {
+                    this.settings.save();
+                    cx.notify(); // the status bar reflects proxy state live
+                }
+            })
+            .detach();
+        }
+
         let library = Library::load();
         let expanded = library.folders.iter().map(|f| f.id.clone()).collect();
         // Open the first saved doc, if any.
@@ -405,6 +443,9 @@ impl Workspace {
             raw_json_editor,
             raw_json_error: None,
             copied_curl: false,
+            proxy_input,
+            timeout_input,
+            ca_input,
             model_options: Vec::new(),
             run: None,
             history: HistoryStore::load(),
@@ -519,10 +560,11 @@ impl Workspace {
         };
         let url = models_url(&doc.host);
         let headers = doc_headers(&doc);
+        let conn = self.conn_config();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { runner::fetch_models(&url, &headers) })
+                .spawn(async move { runner::fetch_models(&url, &headers, &conn) })
                 .await;
             let note = match &result {
                 Ok(models) if models.len() == 1 => Notification::success("fetched 1 model"),
@@ -895,7 +937,14 @@ impl Workspace {
         };
         let (tx, rx) = async_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
-        spawn_run(request, protocol, doc.params.stream, cancel.clone(), tx);
+        spawn_run(
+            request,
+            protocol,
+            doc.params.stream,
+            self.conn_config(),
+            cancel.clone(),
+            tx,
+        );
         let task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = rx.recv().await {
                 let alive = cx
@@ -1123,6 +1172,32 @@ impl Workspace {
         }
         self.record_history(cx);
         cx.notify();
+    }
+
+    // ---- connection settings (status-bar gear) ----------------------------
+
+    /// Write-through from the popover's inputs into settings.json.
+    fn apply_conn_settings(&mut self, cx: &Context<Self>) -> bool {
+        self.settings.proxy = self.proxy_input.read(cx).value().to_string();
+        self.settings.timeout_secs = self
+            .timeout_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|secs| (1..=3600).contains(secs))
+            .unwrap_or(60);
+        self.settings.ca_path = self.ca_input.read(cx).value().to_string();
+        true
+    }
+
+    fn conn_config(&self) -> ConnConfig {
+        ConnConfig {
+            proxy: self.settings.proxy.clone(),
+            timeout_secs: self.settings.timeout_secs,
+            ca_path: self.settings.ca_path.clone(),
+        }
     }
 
     // ---- title bar -------------------------------------------------------
@@ -1731,6 +1806,28 @@ impl Workspace {
                     .text_color(cx.theme().muted_foreground)
                     .child(text),
             );
+        // Proxy indicator: present only while a proxy is configured (the
+        // scheme is stripped — the host:port is what matters at a glance).
+        let proxy = self.settings.proxy.trim().to_string();
+        if !proxy.is_empty() {
+            let host = proxy
+                .split_once("://")
+                .map_or(proxy.as_str(), |(_, rest)| rest);
+            bar = bar
+                .child(
+                    Icon::new(IconName::ArrowLeftRight)
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(host.to_string()),
+                );
+        }
         if !self.is_streaming() && self.selected.is_some() {
             // Re-send shortcut hint, right-aligned; hidden while streaming
             // (⌘R is a no-op then) and with nothing selected.
@@ -1741,7 +1838,111 @@ impl Workspace {
                     .child("⌘R"),
             );
         }
-        bar
+        bar.child(self.render_conn_settings_popover())
+    }
+
+    /// The status-bar gear: connection settings in an anchored popover —
+    /// proxy / timeout / CA bundle, write-through to settings.json. The gear
+    /// reads as selected while a proxy or CA bundle is active; the tooltip
+    /// carries the full summary.
+    fn render_conn_settings_popover(&self) -> impl IntoElement {
+        let proxy = self.settings.proxy.trim().to_string();
+        let ca_path = self.settings.ca_path.trim().to_string();
+        let timeout = self.settings.timeout_secs;
+        let active = !proxy.is_empty() || !ca_path.is_empty();
+        let summary = format!(
+            "{} · {timeout}s{}",
+            if proxy.is_empty() {
+                "direct"
+            } else {
+                proxy.as_str()
+            },
+            if ca_path.is_empty() {
+                ""
+            } else {
+                " · CA bundle"
+            },
+        );
+
+        let proxy_input = self.proxy_input.clone();
+        let timeout_input = self.timeout_input.clone();
+        let ca_input = self.ca_input.clone();
+        Popover::new("conn-settings")
+            .anchor(Anchor::TopRight)
+            .trigger(
+                Button::new("conn-gear")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Settings2)
+                    .tooltip(summary)
+                    .when(active, |button| button.secondary()),
+            )
+            .content(move |_, _, cx| {
+                // The inputs write through via their subscriptions; this only
+                // renders them and the current configuration error, if any.
+                let conn = ConnConfig {
+                    proxy: proxy_input.read(cx).value().to_string(),
+                    timeout_secs: timeout_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap_or(60),
+                    ca_path: ca_input.read(cx).value().to_string(),
+                };
+                let error = runner::conn_error(&conn);
+                let label = |text: &'static str| {
+                    div()
+                        .w(px(96.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text)
+                };
+                v_flex()
+                    .w(px(340.))
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(label("proxy"))
+                            .child(Input::new(&proxy_input).flex_1().min_w_0()),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(label("timeout (s)"))
+                            .child(Input::new(&timeout_input).w(px(120.))),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(label("CA bundle"))
+                            .child(Input::new(&ca_input).flex_1().min_w_0()),
+                    )
+                    .when_some(error, |pane, error| {
+                        pane.child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .text_size(px(14.))
+                                        .text_color(cx.theme().danger),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .min_w_0()
+                                        .text_color(cx.theme().danger)
+                                        .child(error),
+                                ),
+                        )
+                    })
+            })
     }
 }
 

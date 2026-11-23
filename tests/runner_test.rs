@@ -16,7 +16,7 @@ use sseva::core::protocol::chat::ChatCompletions;
 use sseva::core::protocol::messages::Anthropic;
 use sseva::core::protocol::responses::Responses;
 use sseva::core::request::BuiltRequest;
-use sseva::core::runner::{RunnerEvent, fetch_models, spawn_run};
+use sseva::core::runner::{ConnConfig, RunnerEvent, fetch_models, spawn_run};
 
 fn request_for(port: u16) -> BuiltRequest {
     BuiltRequest {
@@ -168,6 +168,7 @@ fn happy_stream_end_to_end() {
         request_for(port),
         Box::new(ChatCompletions),
         true,
+        ConnConfig::default(),
         Arc::new(AtomicBool::new(false)),
         tx,
     );
@@ -254,6 +255,7 @@ fn responses_stream_end_to_end() {
         },
         Box::new(Responses),
         true,
+        ConnConfig::default(),
         Arc::new(AtomicBool::new(false)),
         tx,
     );
@@ -351,6 +353,7 @@ fn anthropic_stream_end_to_end() {
         request,
         Box::new(Anthropic::default()),
         true,
+        ConnConfig::default(),
         Arc::new(AtomicBool::new(false)),
         tx,
     );
@@ -420,6 +423,7 @@ fn chat_tool_stream_end_to_end() {
         request_for(port),
         Box::new(ChatCompletions),
         true,
+        ConnConfig::default(),
         Arc::new(AtomicBool::new(false)),
         tx,
     );
@@ -466,6 +470,7 @@ fn http_error_body_surfaces() {
         request_for(port),
         Box::new(ChatCompletions),
         true,
+        ConnConfig::default(),
         Arc::new(AtomicBool::new(false)),
         tx,
     );
@@ -501,6 +506,7 @@ fn cancel_flag_stops_worker_between_reads() {
         request_for(port),
         Box::new(ChatCompletions),
         true,
+        ConnConfig::default(),
         cancel.clone(),
         tx,
     );
@@ -521,6 +527,7 @@ fn dropping_receiver_cancels_worker() {
         request_for(port),
         Box::new(ChatCompletions),
         true,
+        ConnConfig::default(),
         cancel,
         tx,
     );
@@ -542,6 +549,7 @@ fn connection_refused_is_transport_error() {
         request_for(port),
         Box::new(ChatCompletions),
         true,
+        ConnConfig::default(),
         Arc::new(AtomicBool::new(false)),
         tx,
     );
@@ -574,6 +582,7 @@ fn fetch_models_end_to_end() {
     let models = fetch_models(
         &format!("http://127.0.0.1:{port}/v1/models"),
         &[("x-api-key".into(), "sk-x".into())],
+        &ConnConfig::default(),
     )
     .unwrap();
     server.join().unwrap();
@@ -592,7 +601,92 @@ fn fetch_models_http_error_surfaces() {
         stream.write_all(body.as_bytes()).unwrap();
     });
 
-    let error = fetch_models(&format!("http://127.0.0.1:{port}/v1/models"), &[]).unwrap_err();
+    let error = fetch_models(
+        &format!("http://127.0.0.1:{port}/v1/models"),
+        &[],
+        &ConnConfig::default(),
+    )
+    .unwrap_err();
     server.join().unwrap();
     assert!(error.starts_with("HTTP 401"), "got: {error}");
+}
+
+#[test]
+fn proxied_run_goes_through_the_proxy() {
+    // The "target" is port 1 — nothing listens there, so a direct connection
+    // is refused; success proves the request went via the proxy. The proxy
+    // stub also asserts the absolute-form request line proxies carry.
+    let (proxy_port, server) = serve_once_inspecting(|stream, head| {
+        assert!(
+            head.starts_with("CONNECT 127.0.0.1:1 HTTP/1.1"),
+            "proxy tunnel CONNECT, got: {head}"
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .unwrap();
+        // The real request rides inside the tunnel, origin-form.
+        let tunneled = drain_request(stream);
+        assert!(
+            tunneled.starts_with("POST /v1/chat/completions HTTP/1.1"),
+            "tunneled request, got: {tunneled}"
+        );
+        sse_head(stream);
+        write_chunk(stream, &data_event("via proxy"));
+        end_chunks(stream);
+    });
+    let (tx, rx) = unbounded();
+    let handle = spawn_run(
+        BuiltRequest {
+            url: "http://127.0.0.1:1/v1/chat/completions".into(),
+            headers: Vec::new(),
+            body: "{}".into(),
+        },
+        Box::new(ChatCompletions),
+        true,
+        ConnConfig {
+            proxy: format!("http://127.0.0.1:{proxy_port}"),
+            ..ConnConfig::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        tx,
+    );
+    let events = recv_until_done(&rx);
+    handle.join().unwrap();
+    server.join().unwrap();
+    assert!(matches!(
+        events.first(),
+        Some(RunnerEvent::Started { status: 200, .. })
+    ));
+    let delta = events.iter().find_map(|event| match event {
+        RunnerEvent::Sse { items, .. } => items.iter().find_map(|item| match item {
+            StreamItem::Delta(text) => Some(text.clone()),
+            _ => None,
+        }),
+        _ => None,
+    });
+    assert_eq!(delta.as_deref(), Some("via proxy"));
+}
+
+#[test]
+fn invalid_proxy_fails_the_run_loudly() {
+    let (tx, rx) = unbounded();
+    let handle = spawn_run(
+        request_for(1),
+        Box::new(ChatCompletions),
+        true,
+        ConnConfig {
+            proxy: "http://".into(), // no authority — never parsed
+            ..ConnConfig::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        tx,
+    );
+    let event = recv(&rx);
+    handle.join().unwrap();
+    match event {
+        RunnerEvent::Failed(RunError::Transport(message)) => {
+            assert!(message.starts_with("proxy:"), "got: {message}");
+        }
+        other => panic!("expected transport failure, got: {other:?}"),
+    }
 }

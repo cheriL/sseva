@@ -22,6 +22,22 @@ pub struct Settings {
     pub theme: ThemeChoice,
     pub sidebar_width: f32,
     pub request_height: f32,
+    /// Proxy URL ("" = direct). http:// and socks5:// (any scheme `Proxy::new`
+    /// accepts); applies to every request sseva makes.
+    #[serde(default)]
+    pub proxy: String,
+    /// Connect + per-read timeout in seconds (streams stay unbounded overall).
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u32,
+    /// PEM bundle path ("" = built-in roots). curl `--cacert` semantics: the
+    /// bundle REPLACES the built-in roots — for a MITM proxy, put its CA (and
+    /// any roots you still need) in the file.
+    #[serde(default)]
+    pub ca_path: String,
+}
+
+pub fn default_timeout_secs() -> u32 {
+    60
 }
 
 impl Default for Settings {
@@ -30,6 +46,9 @@ impl Default for Settings {
             theme: ThemeChoice::default(),
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             request_height: DEFAULT_REQUEST_HEIGHT,
+            proxy: String::new(),
+            timeout_secs: default_timeout_secs(),
+            ca_path: String::new(),
         }
     }
 }
@@ -68,12 +87,30 @@ mod tests {
             theme: ThemeChoice::Dark,
             sidebar_width: 300.,
             request_height: 480.,
+            proxy: "socks5://127.0.0.1:7890".into(),
+            timeout_secs: 30,
+            ca_path: "/tmp/ca.pem".into(),
         };
         let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.theme, ThemeChoice::Dark);
         assert_eq!(back.sidebar_width, 300.);
         assert_eq!(back.request_height, 480.);
+        assert_eq!(back.proxy, "socks5://127.0.0.1:7890");
+        assert_eq!(back.timeout_secs, 30);
+        assert_eq!(back.ca_path, "/tmp/ca.pem");
+    }
+
+    #[test]
+    fn legacy_settings_load_with_conn_defaults() {
+        // settings.json from before connection settings existed.
+        let s: Settings = serde_json::from_str(
+            r#"{"theme":"light","sidebar_width":240.0,"request_height":360.0}"#,
+        )
+        .unwrap();
+        assert_eq!(s.proxy, "");
+        assert_eq!(s.timeout_secs, 60);
+        assert_eq!(s.ca_path, "");
     }
 
     #[test]
@@ -102,5 +139,8 @@ mod tests {
         assert_eq!(s.theme, ThemeChoice::System);
         assert_eq!(s.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
         assert_eq!(s.request_height, DEFAULT_REQUEST_HEIGHT);
+        assert_eq!(s.proxy, "");
+        assert_eq!(s.timeout_secs, 60);
+        assert_eq!(s.ca_path, "");
     }
 }

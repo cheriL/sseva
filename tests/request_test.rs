@@ -7,6 +7,7 @@ use sseva::core::request::{
     AuthHeaderKind, DraftMessage, GenParams, Role, chat_completions_body, chat_completions_url,
     models_url, parse_chat_completions_body, parse_models_body, request_headers,
 };
+use sseva::core::runner::ConnConfig;
 
 fn header(key: &str, value: &str, enabled: bool) -> HeaderRow {
     HeaderRow {
@@ -249,6 +250,7 @@ fn curl_export() {
             &doc_headers,
         ),
         &body,
+        &ConnConfig::default(),
     );
     assert!(masked.starts_with("curl -N -X POST https://api.deepseek.com/v1/chat/completions"));
     assert!(masked.contains("-H 'Authorization: Bearer sk-1••••'"));
@@ -266,6 +268,7 @@ fn curl_export() {
         &url,
         &request_headers(AuthHeaderKind::default(), "sk-1234567890", &[]),
         &body,
+        &ConnConfig::default(),
     );
     assert!(real.contains("-H 'Authorization: Bearer sk-1234567890'"));
 }
@@ -279,6 +282,7 @@ fn curl_command_parses_back_with_shell_words() {
         "https://api.openai.com/v1/chat/completions",
         &request_headers(AuthHeaderKind::default(), "sk-abc", &[]),
         body,
+        &ConnConfig::default(),
     );
     let words = shell_words::split(&command).unwrap();
     assert_eq!(words[0], "curl");

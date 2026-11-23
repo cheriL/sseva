@@ -1,5 +1,7 @@
 //! Copy-as-cURL export (POSIX single-quoting, `-N` for streaming).
 
+use super::runner::ConnConfig;
+
 /// Mask a secret for sharing: keep a short prefix, hide the rest.
 pub fn mask_secret(secret: &str) -> String {
     let trimmed = secret.trim();
@@ -26,9 +28,17 @@ pub fn sh_quote(text: &str) -> String {
     }
 }
 
-/// Build a runnable cURL command from a ready request. Body should be compact JSON.
-pub fn build(url: &str, headers: &[(String, String)], body: &str) -> String {
+/// Build a runnable cURL command from a ready request. Body should be compact
+/// JSON. Connection settings ride along (`--proxy` / `--cacert`) so the export
+/// reproduces what sseva would send.
+pub fn build(url: &str, headers: &[(String, String)], body: &str, conn: &ConnConfig) -> String {
     let mut lines = vec![format!("curl -N -X POST {}", sh_quote(url))];
+    if !conn.proxy.trim().is_empty() {
+        lines.push(format!("  --proxy {}", sh_quote(conn.proxy.trim())));
+    }
+    if !conn.ca_path.trim().is_empty() {
+        lines.push(format!("  --cacert {}", sh_quote(conn.ca_path.trim())));
+    }
     for (key, value) in headers {
         lines.push(format!("  -H {}", sh_quote(&format!("{key}: {value}"))));
     }
@@ -66,10 +76,29 @@ mod tests {
             "https://api.openai.com/v1/chat/completions",
             &[("Authorization".into(), "Bearer sk-1••••".into())],
             "{\"model\":\"gpt\"}",
+            &ConnConfig::default(),
         );
         assert!(out.starts_with("curl -N -X POST https://api.openai.com/v1/chat/completions"));
         assert!(out.contains("-H 'Authorization: Bearer sk-1••••'"));
         assert!(out.ends_with("-d '{\"model\":\"gpt\"}'"));
         assert_eq!(out.matches(" \\\n").count(), 2);
+    }
+
+    #[test]
+    fn build_carries_connection_settings() {
+        let out = build(
+            "https://api.openai.com/v1/chat/completions",
+            &[],
+            "{}",
+            &ConnConfig {
+                proxy: "socks5://127.0.0.1:7890".into(),
+                timeout_secs: 30,
+                ca_path: "/tmp/mitm ca.pem".into(),
+            },
+        );
+        // Connection flags sit right after the URL, before headers/body.
+        let second_line = out.lines().nth(1).unwrap();
+        assert!(second_line.starts_with("  --proxy socks5://127.0.0.1:7890"));
+        assert!(out.contains("  --cacert '/tmp/mitm ca.pem'"));
     }
 }

@@ -8,6 +8,7 @@ use sseva::core::request::{
     AuthHeaderKind, DraftMessage, GenParams, Role, build_body, build_url, parse_body,
     parse_responses_body, request_headers, responses_body, responses_url,
 };
+use sseva::core::runner::ConnConfig;
 use sseva::core::sse::SseEvent;
 
 fn typed_event(name: &str, data: serde_json::Value) -> SseEvent {
@@ -365,6 +366,7 @@ fn curl_export_uses_responses_url() {
         &responses_url("https://api.openai.com"),
         &request_headers(AuthHeaderKind::default(), "sk-abc", &[]),
         &body,
+        &ConnConfig::default(),
     );
     assert!(command.starts_with("curl -N -X POST https://api.openai.com/v1/responses"));
     assert!(command.contains("-H 'Authorization: Bearer sk-abc'"));

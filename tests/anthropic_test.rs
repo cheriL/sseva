@@ -441,7 +441,12 @@ fn curl_export_uses_messages_url_and_version_header() {
     doc.messages = vec![msg(Role::User, "hi")];
     let built = build_request(&doc);
     assert_eq!(built.url, "https://api.anthropic.com/v1/messages");
-    let command = curl::build(&built.url, &built.headers, &built.body);
+    let command = curl::build(
+        &built.url,
+        &built.headers,
+        &built.body,
+        &sseva::core::runner::ConnConfig::default(),
+    );
     assert!(command.starts_with("curl -N -X POST https://api.anthropic.com/v1/messages"));
     assert!(command.contains("-H 'x-api-key: sk-ant-1'"));
     assert!(command.contains(&format!("-H 'anthropic-version: {ANTHROPIC_VERSION}'")));

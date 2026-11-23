@@ -660,6 +660,7 @@ impl Workspace {
             &build_url(doc.protocol, &doc.host),
             &request_headers(doc.auth_header, &auth, &doc.headers),
             &body,
+            &self.conn_config(),
         );
         cx.write_to_clipboard(ClipboardItem::new_string(command));
         self.flash_copied(cx);
