@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::library::{ResponseFormat, ToolDef};
+use super::metrics::estimate_tokens;
 
 /// Chat role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -861,6 +862,32 @@ pub fn doc_headers(doc: &super::library::RequestDoc) -> Vec<(String, String)> {
         }
         ProtocolKind::Anthropic => anthropic_headers(doc.auth_header, &doc.auth, &doc.headers),
     }
+}
+
+/// Estimated prompt-side tokens for a request doc: every message's content
+/// plus chat framing, the tool definitions that ride, and the structured-
+/// output schema — the text the provider tokenizes as input. A bytes/4
+/// estimate ([`estimate_tokens`]); the run's reported usage is the exact count.
+pub fn estimate_prompt_tokens(doc: &super::library::RequestDoc) -> u64 {
+    if doc.messages.is_empty() {
+        return 0;
+    }
+    // Chat framing: ~4 tokens per message (role + delimiters) and the reply
+    // primer.
+    let mut tokens = 3 + 4 * doc.messages.len() as u64;
+    for message in &doc.messages {
+        tokens += estimate_tokens(&message.content);
+    }
+    for tool in sendable_tools(&doc.tools) {
+        tokens += estimate_tokens(tool.name.trim()) + estimate_tokens(tool.description.trim());
+        if let Some(schema) = parse_schema(&tool.parameters) {
+            tokens += estimate_tokens(&schema.to_string());
+        }
+    }
+    if let Some((_, _, schema)) = format_parts(doc.response_format.as_ref()) {
+        tokens += estimate_tokens(&schema.to_string());
+    }
+    tokens
 }
 
 // ---- model list -----------------------------------------------------------

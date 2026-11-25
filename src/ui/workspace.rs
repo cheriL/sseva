@@ -29,6 +29,7 @@ use sseva::core::error::RunError;
 use sseva::core::history::{HistoryEntry, HistoryStatus, HistoryStore, TimelineRow};
 use sseva::core::library::{Folder, Library, RequestDoc, new_id};
 use sseva::core::metrics::{MetricsAccumulator, Usage};
+use sseva::core::pricing::PricingStore;
 use sseva::core::prompts::PromptStore;
 use sseva::core::protocol::chat::ChatCompletions;
 use sseva::core::protocol::messages::Anthropic;
@@ -267,6 +268,14 @@ pub struct Workspace {
     pub(crate) proxy_input: Entity<InputState>,
     pub(crate) timeout_input: Entity<InputState>,
     pub(crate) ca_input: Entity<InputState>,
+    // Pricing popover inputs (request footer). Bound to the selected doc's
+    // model whenever the popover opens; they only render inside it.
+    pub(crate) price_in_input: Entity<InputState>,
+    pub(crate) price_out_input: Entity<InputState>,
+    /// Model the pricing inputs edit — the one they were bound to on open.
+    pub(crate) price_model: String,
+    /// Per-model prices (pricing.json) behind the cost estimates.
+    pub(crate) pricing: PricingStore,
     /// Models from the last /v1/models fetch (connection-row model dropdown).
     pub(crate) model_options: Vec<String>,
     /// Current/last run (Send starts one; Stop cancels).
@@ -344,6 +353,7 @@ impl Workspace {
             cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) && this.apply_conn_edits(cx) {
                     this.library.save();
+                    cx.notify(); // the request footer prices the model as it changes
                 }
             })
             .detach();
@@ -444,6 +454,29 @@ impl Workspace {
             .detach();
         }
 
+        // Pricing inputs (request-footer popover). The kit's `validate` is an
+        // input filter — it rejects the keystroke, so a negative or non-numeric
+        // price can't be typed at all.
+        let price_in_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("—")
+                .validate(request_pane::valid_price)
+        });
+        let price_out_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("—")
+                .validate(request_pane::valid_price)
+        });
+        for input in [&price_in_input, &price_out_input] {
+            cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.apply_price_edits(cx);
+                    cx.notify(); // the footer's cost follows the price
+                }
+            })
+            .detach();
+        }
+
         let library = Library::load();
         let expanded = library.folders.iter().map(|f| f.id.clone()).collect();
         // Open the first saved doc, if any.
@@ -482,6 +515,10 @@ impl Workspace {
             proxy_input,
             timeout_input,
             ca_input,
+            price_in_input,
+            price_out_input,
+            price_model: String::new(),
+            pricing: PricingStore::load(),
             model_options: Vec::new(),
             run: None,
             batch_runs: Vec::new(),

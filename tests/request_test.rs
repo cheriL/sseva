@@ -291,3 +291,62 @@ fn curl_command_parses_back_with_shell_words() {
     assert_eq!(words[6], "Authorization: Bearer sk-abc");
     assert_eq!(words.last().unwrap(), body);
 }
+
+#[test]
+fn prompt_token_estimate_counts_what_rides_the_request() {
+    use sseva::core::library::{RequestDoc, ResponseFormat, ToolDef};
+    use sseva::core::request::{DraftMessage, Role, estimate_prompt_tokens};
+
+    let mut doc = RequestDoc::new("estimate");
+    // Nothing to send yet.
+    assert_eq!(estimate_prompt_tokens(&doc), 0);
+
+    // One message: 12 ASCII bytes → 3 tokens, plus 4 framing + 3 reply primer.
+    doc.messages.push(DraftMessage {
+        role: Role::User,
+        content: "Hello world!".into(),
+    });
+    assert_eq!(estimate_prompt_tokens(&doc), 3 + 4 + 3);
+
+    // CJK counts its UTF-8 bytes (3 per char), not its chars: 8 chars = 24
+    // bytes → 6 tokens, where a chars/4 estimate would read 2.
+    doc.messages[0].content = "今天天气怎么样？".into();
+    assert_eq!(estimate_prompt_tokens(&doc), 3 + 4 + 6);
+
+    // Tools count only when they ride (enabled + named), schema text only
+    // while it parses — the same rules as the body builder.
+    doc.tools.push(ToolDef {
+        name: " get_weather ".into(),              // trimmed: 11 bytes → 3
+        description: "Current weather".into(),     // 15 bytes → 4
+        parameters: r#"{"type":"object"}"#.into(), // 20 bytes compact → 5
+        enabled: true,
+    });
+    doc.tools.push(ToolDef {
+        name: "disabled".into(),
+        description: "never counted".into(),
+        parameters: "{}".into(),
+        enabled: false,
+    });
+    doc.tools.push(ToolDef {
+        name: "   ".into(),
+        description: "never counted either".into(),
+        parameters: "{}".into(),
+        enabled: true,
+    });
+    let tool_tokens = 3 + 4 + 6 + 3 + 4 + 5;
+    assert_eq!(estimate_prompt_tokens(&doc), tool_tokens);
+
+    // Unparseable schema text is not sent — and not counted.
+    doc.tools[0].parameters = "{not json".into();
+    assert_eq!(estimate_prompt_tokens(&doc), tool_tokens - 5);
+
+    // Structured output: the schema rides when it parses.
+    doc.response_format = Some(ResponseFormat {
+        name: "out".into(),
+        strict: true,
+        schema: "{ broken".into(),
+    });
+    assert_eq!(estimate_prompt_tokens(&doc), tool_tokens - 5);
+    doc.response_format.as_mut().unwrap().schema = r#"{"a":1}"#.into(); // 7 bytes → 2
+    assert_eq!(estimate_prompt_tokens(&doc), tool_tokens - 5 + 2);
+}

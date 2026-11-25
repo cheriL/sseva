@@ -22,6 +22,7 @@ use gpui_kit::*;
 use sseva::core::error::RunError;
 use sseva::core::history::{HistoryEntry, HistoryStatus, TimelineRow};
 use sseva::core::metrics::MetricsAccumulator;
+use sseva::core::pricing::{PricingStore, fmt_cost};
 use sseva::core::protocol::ToolCallRecord;
 
 use super::{RunState, RunStatus, Workspace};
@@ -30,6 +31,8 @@ use super::{RunState, RunStatus, Workspace};
 /// (`now_ms` is the elapsed reference; finished runs carry `ended_ms`, so a
 /// history view passes 0).
 pub(super) struct RunView<'a> {
+    /// The model that answered — prices the run's usage.
+    pub model: &'a str,
     pub text: &'a str,
     pub raw: &'a str,
     pub timeline: &'a [TimelineRow],
@@ -88,6 +91,7 @@ impl Workspace {
         let (view, rerun) = if let Some(entry) = history_entry {
             (
                 RunView {
+                    model: &entry.model,
                     text: &entry.text,
                     raw: &entry.raw,
                     timeline: &entry.timeline,
@@ -106,6 +110,7 @@ impl Workspace {
         } else if let Some(run) = self.run.as_ref() {
             (
                 RunView {
+                    model: &run.doc.model,
                     text: &run.text,
                     raw: &run.raw,
                     timeline: &run.timeline,
@@ -228,7 +233,7 @@ impl Workspace {
             0 => Self::render_stream_view(&view, &self.stream_scroll, markdown, cx),
             1 => Self::render_timeline_view(&view, &self.timeline_scroll),
             2 => Self::render_raw_view(&view, &self.raw_scroll, cx),
-            _ => Self::render_metrics_view(&view, cx),
+            _ => self.render_metrics_view(&view, cx),
         };
         pane.child(content).into_any_element()
     }
@@ -360,10 +365,11 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_metrics_view(view: &RunView, cx: &Context<Self>) -> AnyElement {
+    fn render_metrics_view(&self, view: &RunView, cx: &Context<Self>) -> AnyElement {
         let metrics = view.metrics;
         let now = view.now_ms;
         let (tokens, estimated) = metrics.completion_tokens();
+        let cost = self.pricing.run_cost(view.model, metrics);
 
         let mut stats = h_flex()
             .flex_wrap()
@@ -413,6 +419,9 @@ impl Workspace {
         }
         if let Some(prompt) = metrics.prompt_tokens() {
             stats = stats.child(stat(fmt_tokens(prompt), "prompt tok", cx));
+        }
+        if let Some(cost) = cost {
+            stats = stats.child(stat(fmt_cost(cost), "cost", cx));
         }
 
         // Chunk-interval bars: the first bar is the wait to the first chunk,
@@ -514,7 +523,7 @@ impl Workspace {
             v_flex()
                 .flex_1()
                 .min_h_0()
-                .child(Self::compare_metrics_table(&a, b.as_ref(), cx))
+                .child(self.compare_metrics_table(&a, b.as_ref(), cx))
                 .child(
                     h_flex()
                         .flex_1()
@@ -559,9 +568,9 @@ impl Workspace {
 
     /// A/B metrics: one row per metric, A and B columns, signed delta on B
     /// (green/red only where better has a direction — latency and tok/s).
-    fn compare_metrics_table(a: &SideInfo, b: Option<&SideInfo>, cx: &Context<Self>) -> Div {
-        let av = MetricVals::of(a);
-        let bv = b.map(MetricVals::of);
+    fn compare_metrics_table(&self, a: &SideInfo, b: Option<&SideInfo>, cx: &Context<Self>) -> Div {
+        let av = MetricVals::of(a, &self.pricing);
+        let bv = b.map(|side| MetricVals::of(side, &self.pricing));
         let b_val = |f: fn(&MetricVals) -> f64| bv.as_ref().map(f);
 
         let mut rows = vec![
@@ -626,6 +635,17 @@ impl Workspace {
                 (b_val(|v| v.tools as f64), false),
                 MetricFmt::Count,
                 None,
+                cx,
+            ));
+        }
+        if av.cost.is_some() || bv.as_ref().and_then(|v| v.cost).is_some() {
+            // Cheaper is better — the delta colors by direction.
+            rows.push(metric_row(
+                "cost",
+                (av.cost, false),
+                (bv.as_ref().and_then(|v| v.cost), false),
+                MetricFmt::Cost,
+                Some(true),
                 cx,
             ));
         }
@@ -781,7 +801,7 @@ impl Workspace {
                 .p_2()
                 .overflow_x_scrollbar();
             for (ix, (run, scroll)) in self.batch_runs.iter().zip(&self.grid_scrolls).enumerate() {
-                row = row.child(Self::grid_cell(ix, run, scroll, cx));
+                row = row.child(self.grid_cell(ix, run, scroll, cx));
             }
             row.into_any_element()
         };
@@ -796,8 +816,15 @@ impl Workspace {
     }
 
     /// One grid cell: status dot + model header over its own scrollable
-    /// text, with an inline metrics footer (`TTFT · total · tok/s`).
-    fn grid_cell(ix: usize, run: &RunState, scroll: &ScrollHandle, cx: &Context<Self>) -> Div {
+    /// text, with an inline metrics footer (`TTFT · total · tok/s`, then the
+    /// run's cost once its usage and the model's price are both known).
+    fn grid_cell(
+        &self,
+        ix: usize,
+        run: &RunState,
+        scroll: &ScrollHandle,
+        cx: &Context<Self>,
+    ) -> Div {
         let mono = cx.theme().mono_font_family.clone();
         let dot = match run.status {
             RunStatus::Streaming => cx.theme().primary,
@@ -806,7 +833,7 @@ impl Workspace {
             RunStatus::Cancelled => cx.theme().muted_foreground,
         };
         let now = run.started.elapsed().as_millis() as u64;
-        let summary = format!(
+        let mut summary = format!(
             "{} · {} · {:.1} tok/s",
             run.metrics
                 .ttft_ms()
@@ -815,6 +842,9 @@ impl Workspace {
             fmt_secs(run.metrics.total_ms(now)),
             run.metrics.tokens_per_sec(now),
         );
+        if let Some(cost) = self.pricing.run_cost(&run.doc.model, &run.metrics) {
+            summary.push_str(&format!(" · {}", fmt_cost(cost)));
+        }
         v_flex()
             .flex_1()
             .min_w(px(280.))
@@ -878,6 +908,8 @@ impl Workspace {
                     .border_color(cx.theme().border)
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(summary),
@@ -1044,10 +1076,12 @@ struct MetricVals {
     chunks: f64,
     prompt: Option<f64>,
     tools: u64,
+    /// Usage × the model's price; only while both are known.
+    cost: Option<f64>,
 }
 
 impl MetricVals {
-    fn of(side: &SideInfo) -> Self {
+    fn of(side: &SideInfo, pricing: &PricingStore) -> Self {
         let (tokens, estimated) = side.metrics.completion_tokens();
         Self {
             ttft: side.metrics.ttft_ms().map(|ms| ms as f64),
@@ -1058,6 +1092,7 @@ impl MetricVals {
             chunks: side.metrics.chunk_count as f64,
             prompt: side.metrics.prompt_tokens().map(|t| t as f64),
             tools: side.metrics.tool_calls,
+            cost: pricing.run_cost(side.model, side.metrics),
         }
     }
 }
@@ -1071,6 +1106,8 @@ enum MetricFmt {
     Float1,
     /// Plain integer count.
     Count,
+    /// Dollars → `$0.0036`.
+    Cost,
 }
 
 impl MetricFmt {
@@ -1079,6 +1116,7 @@ impl MetricFmt {
             MetricFmt::Ms => fmt_ms(v as u64),
             MetricFmt::Float1 => format!("{v:.1}"),
             MetricFmt::Count => format!("{}", v as u64),
+            MetricFmt::Cost => fmt_cost(v),
         }
     }
 }
@@ -1209,6 +1247,7 @@ mod tests {
         assert_eq!(MetricFmt::Ms.value(1300.), "1.3s");
         assert_eq!(MetricFmt::Float1.value(42.14), "42.1");
         assert_eq!(MetricFmt::Count.value(1204.), "1204");
+        assert_eq!(MetricFmt::Cost.value(0.0036), "$0.0036");
     }
 
     #[test]
@@ -1227,6 +1266,11 @@ mod tests {
             Some("-12".to_string())
         );
         assert_eq!(delta_str(MetricFmt::Ms, 100., 100.), None);
+        // A cheaper B reads as a negative dollar delta.
+        assert_eq!(
+            delta_str(MetricFmt::Cost, 0.0054, 0.0021),
+            Some("-$0.0033".to_string())
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Editor, Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    popover::Popover,
     scroll::ScrollableElement as _,
     switch::Switch,
     tab::{Tab, TabBar},
@@ -21,9 +22,11 @@ use gpui_kit::*;
 use sseva::core::curl;
 use sseva::core::library::{HeaderRow, RequestDoc, ResponseFormat, ToolDef};
 use sseva::core::presets;
+use sseva::core::pricing::fmt_cost;
 use sseva::core::protocol::ProtocolKind;
 use sseva::core::request::{
-    AuthHeaderKind, DraftMessage, Role, build_body, build_url, parse_body, request_headers,
+    AuthHeaderKind, DraftMessage, Role, build_body, build_url, estimate_prompt_tokens, parse_body,
+    request_headers,
 };
 
 use super::{Workspace, batch_candidates};
@@ -36,6 +39,12 @@ pub(super) fn valid_f64(text: &str, _: &mut App) -> bool {
 pub(super) fn valid_u64(text: &str, _: &mut App) -> bool {
     let text = text.trim();
     text.is_empty() || text.parse::<u64>().is_ok()
+}
+
+/// A price: a finite, non-negative number, or empty (unset).
+pub(super) fn valid_price(text: &str, _: &mut App) -> bool {
+    let text = text.trim();
+    text.is_empty() || text.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.)
 }
 
 impl Workspace {
@@ -234,7 +243,7 @@ impl Workspace {
 
     // ---- write-through from editors ---------------------------------------
 
-    pub(crate) fn apply_message_edits(&mut self, cx: &Context<Self>) {
+    pub(crate) fn apply_message_edits(&mut self, cx: &mut Context<Self>) {
         let Some((fid, did)) = self.selected.clone() else {
             return;
         };
@@ -253,6 +262,8 @@ impl Workspace {
         if changed {
             self.library.save();
         }
+        // The request footer counts the tokens as they are typed.
+        cx.notify();
     }
 
     pub(crate) fn apply_header_edits(&mut self, cx: &Context<Self>) {
@@ -282,7 +293,7 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn apply_tool_edits(&mut self, cx: &Context<Self>) {
+    pub(crate) fn apply_tool_edits(&mut self, cx: &mut Context<Self>) {
         let Some((fid, did)) = self.selected.clone() else {
             return;
         };
@@ -305,11 +316,13 @@ impl Workspace {
             }
             self.library.save();
         }
+        // Tool definitions ride the prompt: the footer's count follows.
+        cx.notify();
     }
 
     /// Schema-tab write-through; lands only while the feature is enabled (the
     /// tab's switch holds the None/Some state).
-    pub(crate) fn apply_schema_edits(&mut self, cx: &Context<Self>) -> bool {
+    pub(crate) fn apply_schema_edits(&mut self, cx: &mut Context<Self>) -> bool {
         let Some((fid, did)) = self.selected.clone() else {
             return false;
         };
@@ -321,6 +334,8 @@ impl Workspace {
         if let Some(format) = doc.response_format.as_mut() {
             format.name = name;
             format.schema = schema;
+            // The schema rides the prompt: the footer's count follows.
+            cx.notify();
             return true;
         }
         false
@@ -680,6 +695,160 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    // ---- pricing (request footer) ------------------------------------------
+
+    /// Pricing popover write-through: the inputs set the price of the model
+    /// they were bound to when the popover opened (pricing.json). A stale
+    /// binding — the model changed underneath an open popover — never writes.
+    pub(crate) fn apply_price_edits(&mut self, cx: &Context<Self>) {
+        if self.price_model.is_empty()
+            || self.selected_doc().map(|doc| doc.model.as_str()) != Some(self.price_model.as_str())
+        {
+            return;
+        }
+        let price = |input: &Entity<InputState>, cx: &App| {
+            input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.)
+        };
+        let (input, output) = (
+            price(&self.price_in_input, cx),
+            price(&self.price_out_input, cx),
+        );
+        self.pricing.set(&self.price_model, input, output);
+        self.pricing.save();
+    }
+
+    /// Bind the pricing inputs to the selected doc's model, showing its saved
+    /// price. Runs as the popover opens, before its first render; `set_value`
+    /// emits no Change, so nothing writes back.
+    fn sync_pricing_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self
+            .selected_doc()
+            .map(|doc| doc.model.clone())
+            .unwrap_or_default();
+        let price = self.pricing.get(&model).cloned();
+        self.price_model = model;
+        let text = |value: Option<f64>| value.map(|v| v.to_string()).unwrap_or_default();
+        let (input, output) = (
+            price.as_ref().and_then(|price| price.input),
+            price.as_ref().and_then(|price| price.output),
+        );
+        self.price_in_input
+            .update(cx, |s, cx| s.set_value(text(input), window, cx));
+        self.price_out_input
+            .update(cx, |s, cx| s.set_value(text(output), window, cx));
+        cx.notify();
+    }
+
+    /// Request footer: the prompt-side token estimate of the request as it
+    /// stands, then the model's price as a button — its label is the estimated
+    /// input cost (`—` until a price is set) and it opens the pricing popover
+    /// (in / out $ per 1M tokens, write-through). What a run actually cost
+    /// lands with its reported usage, in the response views.
+    fn render_request_footer(&mut self, doc: &RequestDoc, cx: &mut Context<Self>) -> AnyElement {
+        let model = doc.model.clone();
+        let tokens = estimate_prompt_tokens(doc);
+        let price = self.pricing.get(&model).cloned();
+        let cost = price
+            .as_ref()
+            .and_then(|price| price.cost(Some(tokens), None));
+        let muted = cx.theme().muted_foreground;
+
+        let price_control: AnyElement = if model.is_empty() {
+            // No model yet: nothing to price.
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("—")
+                .into_any_element()
+        } else {
+            let tooltip = match &price {
+                Some(price) => format!("{model} · {} per 1M tok", price.describe()),
+                None => format!("set pricing · {model}"),
+            };
+            let in_input = self.price_in_input.clone();
+            let out_input = self.price_out_input.clone();
+            Popover::new("price-popover")
+                .anchor(Anchor::BottomLeft)
+                .trigger(
+                    Button::new("price-edit")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::CircleDollarSign)
+                        .label(cost.map(fmt_cost).unwrap_or_else(|| "—".into()))
+                        .tooltip(tooltip),
+                )
+                // Bind the inputs to the current model as the popover opens.
+                .on_open_change({
+                    let weak = cx.entity().downgrade();
+                    move |open, window, cx| {
+                        if *open && let Some(this) = weak.upgrade() {
+                            this.update(cx, |this, cx| this.sync_pricing_inputs(window, cx));
+                        }
+                    }
+                })
+                .content(move |_, _, cx| {
+                    let label = |text: &'static str| {
+                        div()
+                            .w(px(96.))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(text)
+                    };
+                    v_flex()
+                        .w(px(320.))
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(model.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(label("in $/1M tok"))
+                                .child(Input::new(&in_input).flex_1().min_w_0()),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(label("out $/1M tok"))
+                                .child(Input::new(&out_input).flex_1().min_w_0()),
+                        )
+                })
+                .into_any_element()
+        };
+
+        h_flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .h(px(26.))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().status_bar)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("≈ {tokens} tok")),
+            )
+            .child(price_control)
+            .into_any_element()
     }
 
     // ---- rendering ----------------------------------------------------------
@@ -1570,6 +1739,7 @@ impl Workspace {
                     ),
             )
             .child(content)
+            .child(self.render_request_footer(&doc, cx))
             .into_any_element()
     }
 }

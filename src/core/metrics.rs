@@ -11,9 +11,18 @@ pub struct Usage {
     pub completion_tokens: Option<u64>,
 }
 
-/// chars/4 token estimate (OpenAI-style rough heuristic).
-pub fn est_tokens(chars: usize) -> u64 {
-    (chars as u64).div_ceil(4)
+/// Token estimate from a text's UTF-8 byte length: bytes ÷ 4. ASCII averages
+/// ~4 chars per token on the common BPE vocabularies; CJK is 3 bytes per char,
+/// so it lands near 0.75 tokens/char — between DeepSeek's ~0.6 and OpenAI's
+/// ~1. Always an estimate (`est.` / `≈` in the UI); provider-reported usage is
+/// exact.
+pub fn est_tokens(bytes: usize) -> u64 {
+    (bytes as u64).div_ceil(4)
+}
+
+/// [`est_tokens`] over a text.
+pub fn estimate_tokens(text: &str) -> u64 {
+    est_tokens(text.len())
 }
 
 /// Chunk marks kept for the Metrics chart; plenty for a legible bar row.
@@ -29,6 +38,7 @@ pub struct MetricsAccumulator {
     pub ended_ms: Option<u64>,
     /// SSE data events received (content or not).
     pub chunk_count: u64,
+    /// UTF-8 byte length of the assembled text (feeds the est. token count).
     pub chars: usize,
     pub usage: Option<Usage>,
     /// Tool calls the model started (ToolStart items).
@@ -88,7 +98,7 @@ impl MetricsAccumulator {
         self.ended_ms.unwrap_or(now_ms)
     }
 
-    /// Completion tokens: provider usage when present, else the chars/4
+    /// Completion tokens: provider usage when present, else the bytes/4
     /// estimate. The bool marks estimated.
     pub fn completion_tokens(&self) -> (u64, bool) {
         match self.usage.and_then(|u| u.completion_tokens) {

@@ -35,6 +35,14 @@ timeline, tokens/s, and usage.
   so a MITM CA and any roots you still need go in one PEM file).
 - **Model list**: fetch `GET {host}/v1/models` and pick the model from a
   dropdown, or type it free-form.
+- **Token counter + cost estimate**: the request pane's footer counts the
+  prompt-side tokens (messages, tool definitions, structured-output schema) as
+  you type, next to what the request costs to send. The count is a bytes/4
+  estimate, so CJK prompts don't read three times too small. Prices are yours
+  to set: the same model id sells at different rates per host, so none are
+  bundled. Click the dollar button once to enter a model's input / output
+  price per 1M tokens, and every run on it shows its cost (Metrics, the
+  Compare table, grid footers).
 - **Toasts**: failed interactions (model fetch, send errors) pop a red toast,
   fetch success a green one. Sends that stream stay quiet — the response pane
   is the feedback.
@@ -44,17 +52,18 @@ timeline, tokens/s, and usage.
   - **Timeline** — one row per SSE event, timestamped, virtualized.
   - **Raw** — the wire as sent: response head + every event block.
   - **Metrics** — TTFT, total time, chunk count, tokens/s, usage (or a
-    chars/4 `est.` when the provider reports none), and a bar chart of
-    inter-chunk intervals (stalls read as tall bars).
+    bytes/4 `est.` when the provider reports none), the run's cost once its
+    model is priced, and a bar chart of inter-chunk intervals (stalls read
+    as tall bars).
   - **Compare** — pin any run (or history entry) as side A, then re-send or
     pick another run as side B: metrics side by side with signed deltas
-    (latency and tokens/s colored by direction), and both replies in
+    (latency, tokens/s and cost colored by direction), and both replies in
     independently scrolling panes. A live run streams against the pin in
     real time.
   - **Grid** — batch the same request to several models at once (pick them
     from the Layers button's menu, up to six) and watch every reply stream
-    side by side, each cell with its own latency footer. Every cell lands
-    in history on its own, re-runnable per model.
+    side by side, each cell with its own latency (and cost) footer. Every
+    cell lands in history on its own, re-runnable per model.
 - **History**: every finished run is persisted (≤ 200) with its request
   snapshot and captured views. Open one to inspect it read-only, or re-run it
   — the request replays exactly as recorded, with the API key resolved fresh
@@ -104,7 +113,8 @@ pick the matching path (`/v1/chat/completions`, `/v1/responses`, or
 Everything lives under the OS app-data dir (e.g.
 `~/Library/Application Support/sseva/`): `settings.json` (theme, split
 positions, connection settings), `library.json` (request library),
-`prompts.json` (prompt library), `history.jsonl` (runs).
+`prompts.json` (prompt library), `pricing.json` (per-model prices),
+`history.jsonl` (runs).
 
 ## License
 
