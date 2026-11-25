@@ -38,7 +38,7 @@ timeline, tokens/s, and usage.
 - **Toasts**: failed interactions (model fetch, send errors) pop a red toast,
   fetch success a green one. Sends that stream stay quiet — the response pane
   is the feedback.
-- **Four response views**:
+- **Five response views**:
   - **Stream** — the assembled reply, rendered as Markdown with a word
     fade-in effect as chunks arrive (plain-text toggle included).
   - **Timeline** — one row per SSE event, timestamped, virtualized.
@@ -46,6 +46,11 @@ timeline, tokens/s, and usage.
   - **Metrics** — TTFT, total time, chunk count, tokens/s, usage (or a
     chars/4 `est.` when the provider reports none), and a bar chart of
     inter-chunk intervals (stalls read as tall bars).
+  - **Compare** — pin any run (or history entry) as side A, then re-send or
+    pick another run as side B: metrics side by side with signed deltas
+    (latency and tokens/s colored by direction), and both replies in
+    independently scrolling panes. A live run streams against the pin in
+    real time.
 - **History**: every finished run is persisted (≤ 200) with its request
   snapshot and captured views. Open one to inspect it read-only, or re-run it
   — the request replays exactly as recorded, with the API key resolved fresh

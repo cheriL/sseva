@@ -152,6 +152,27 @@ pub fn format_ts_at(ts_ms: u64, now_ms: u64) -> String {
     }
 }
 
+/// Header clock with seconds (the compare view distinguishes same-minute
+/// runs): `HH:MM:SS` today, else `MM-DD HH:MM:SS`.
+pub fn format_clock(ts_ms: u64) -> String {
+    format_clock_at(ts_ms, now_ms())
+}
+
+/// Deterministic core of [`format_clock`]: both timestamps are inputs.
+pub fn format_clock_at(ts_ms: u64, now_ms: u64) -> String {
+    let (Some(ts), Some(now)) = (
+        Local.timestamp_millis_opt(ts_ms as i64).single(),
+        Local.timestamp_millis_opt(now_ms as i64).single(),
+    ) else {
+        return String::new();
+    };
+    if ts.date_naive() == now.date_naive() {
+        ts.format("%H:%M:%S").to_string()
+    } else {
+        ts.format("%m-%d %H:%M:%S").to_string()
+    }
+}
+
 /// Newest-first history list backed by history.jsonl.
 #[derive(Clone, Debug, Default)]
 pub struct HistoryStore {
@@ -357,6 +378,18 @@ mod tests {
         // Two days older is never the same local day.
         let older = format_ts_at(now.saturating_sub(48 * 3600 * 1000), now);
         assert_eq!(older.len(), 5); // MM-DD
+    }
+
+    #[test]
+    fn format_clock_same_day_and_older() {
+        let now = now_ms();
+        // Same-day: HH:MM:SS (8 chars).
+        assert_eq!(format_clock_at(now, now).len(), 8);
+        // Two days older: MM-DD HH:MM:SS (14 chars).
+        assert_eq!(
+            format_clock_at(now.saturating_sub(48 * 3600 * 1000), now).len(),
+            14
+        );
     }
 
     #[test]

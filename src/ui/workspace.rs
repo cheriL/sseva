@@ -253,6 +253,10 @@ pub struct Workspace {
     /// History entry shown read-only in the response pane (cleared by any
     /// new run or doc selection).
     pub(crate) selected_history: Option<String>,
+    /// Pinned A side of the compare view — a snapshot (never a live
+    /// reference), so later runs/re-runs cannot mutate what was pinned.
+    /// Session-only, not persisted.
+    pub(crate) pinned_run: Option<HistoryEntry>,
     /// Reusable prompts (sidebar Prompts section, prompts.json).
     pub(crate) prompts: PromptStore,
     /// Prompt whose inline text editor is open in the sidebar.
@@ -262,6 +266,8 @@ pub struct Workspace {
     stream_scroll: ScrollHandle,
     raw_scroll: ScrollHandle,
     timeline_scroll: UniformListScrollHandle,
+    compare_a_scroll: ScrollHandle,
+    compare_b_scroll: ScrollHandle,
     /// sidebar | center split (horizontal).
     main_split: Entity<ResizableState>,
     /// request | response split (vertical).
@@ -450,12 +456,15 @@ impl Workspace {
             run: None,
             history: HistoryStore::load(),
             selected_history: None,
+            pinned_run: None,
             prompts: PromptStore::load(),
             expanded_prompt: None,
             prompt_editor: None,
             stream_scroll: ScrollHandle::new(),
             raw_scroll: ScrollHandle::new(),
             timeline_scroll: UniformListScrollHandle::new(),
+            compare_a_scroll: ScrollHandle::new(),
+            compare_b_scroll: ScrollHandle::new(),
             main_split,
             center_split,
         };
@@ -993,6 +1002,45 @@ impl Workspace {
         cx.notify();
     }
 
+    /// History outcome of a run status. Both callers snapshot terminal runs
+    /// only — the Streaming arm is defensive.
+    fn run_outcome(status: RunStatus) -> HistoryStatus {
+        match status {
+            RunStatus::Done | RunStatus::Streaming => HistoryStatus::Ok,
+            RunStatus::Failed => HistoryStatus::Failed,
+            RunStatus::Cancelled => HistoryStatus::Cancelled,
+        }
+    }
+
+    /// Snapshot the run as a history-shaped entry — shared by history
+    /// recording and the compare pin (the pin is its own copy, never a live
+    /// reference, so later runs cannot mutate what was pinned).
+    fn run_entry(run: &RunState) -> HistoryEntry {
+        HistoryEntry {
+            id: new_id(),
+            ts_ms: run.started_wall_ms,
+            doc_id: run.doc.id.clone(),
+            doc_name: run.doc.name.clone(),
+            protocol: run.doc.protocol,
+            host: run.doc.host.clone(),
+            model: run.doc.model.clone(),
+            params: run.doc.params.clone(),
+            messages: run.doc.messages.clone(),
+            headers: run.doc.headers.clone(),
+            tools: run.doc.tools.clone(),
+            response_format: run.doc.response_format.clone(),
+            status: Self::run_outcome(run.status),
+            response_status: run.response_status,
+            error: run.error.as_ref().map(RunError::summary),
+            text: run.text.clone(),
+            text_truncated: run.text_truncated,
+            raw: run.raw.clone(),
+            timeline: run.timeline.clone(),
+            tool_calls: run.tool_calls.records().to_vec(),
+            metrics: run.metrics.clone(),
+        }
+    }
+
     /// Snapshot a finished run into history.jsonl (once per run; payload caps
     /// applied by the store).
     fn record_history(&mut self, cx: &mut Context<Self>) {
@@ -1008,35 +1056,38 @@ impl Workspace {
             return;
         }
         run.recorded = true;
-        let status = match run.status {
-            RunStatus::Done => HistoryStatus::Ok,
-            RunStatus::Failed => HistoryStatus::Failed,
-            RunStatus::Cancelled => HistoryStatus::Cancelled,
-            RunStatus::Streaming => return,
+        let entry = Self::run_entry(run);
+        self.history.push(entry);
+        cx.notify();
+    }
+
+    /// Pin what the response pane is showing (the selected history entry, or
+    /// the finished current run) as side A of the compare view. The snapshot
+    /// never updates afterwards — later runs cannot mutate it.
+    fn pin_current(&mut self, cx: &mut Context<Self>) {
+        let entry = self
+            .selected_history
+            .as_deref()
+            .and_then(|id| self.history.get(id))
+            .cloned();
+        let pinned = match entry {
+            Some(entry) => entry,
+            // Terminal runs only: a partial stream would read as "done".
+            None => match self
+                .run
+                .as_ref()
+                .filter(|run| run.status != RunStatus::Streaming)
+            {
+                Some(run) => Self::run_entry(run),
+                None => return,
+            },
         };
-        self.history.push(HistoryEntry {
-            id: new_id(),
-            ts_ms: run.started_wall_ms,
-            doc_id: run.doc.id.clone(),
-            doc_name: run.doc.name.clone(),
-            protocol: run.doc.protocol,
-            host: run.doc.host.clone(),
-            model: run.doc.model.clone(),
-            params: run.doc.params.clone(),
-            messages: run.doc.messages.clone(),
-            headers: run.doc.headers.clone(),
-            tools: run.doc.tools.clone(),
-            response_format: run.doc.response_format.clone(),
-            status,
-            response_status: run.response_status,
-            error: run.error.as_ref().map(RunError::summary),
-            text: run.text.clone(),
-            text_truncated: run.text_truncated,
-            raw: run.raw.clone(),
-            timeline: run.timeline.clone(),
-            tool_calls: run.tool_calls.records().to_vec(),
-            metrics: run.metrics.clone(),
-        });
+        self.pinned_run = Some(pinned);
+        cx.notify();
+    }
+
+    fn clear_pin(&mut self, cx: &mut Context<Self>) {
+        self.pinned_run = None;
         cx.notify();
     }
 
@@ -1138,6 +1189,9 @@ impl Workspace {
                     }
                     if self.raw_scroll.max_offset().y > px(0.) {
                         self.raw_scroll.scroll_to_bottom();
+                    }
+                    if self.compare_b_scroll.max_offset().y > px(0.) {
+                        self.compare_b_scroll.scroll_to_bottom();
                     }
                     if self.timeline_scroll.is_scrollable() {
                         self.timeline_scroll.scroll_to_bottom();

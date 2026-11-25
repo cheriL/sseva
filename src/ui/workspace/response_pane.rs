@@ -20,11 +20,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use sseva::core::error::RunError;
-use sseva::core::history::TimelineRow;
+use sseva::core::history::{HistoryEntry, HistoryStatus, TimelineRow};
 use sseva::core::metrics::MetricsAccumulator;
 use sseva::core::protocol::ToolCallRecord;
 
-use super::Workspace;
+use super::{RunState, RunStatus, Workspace};
 
 /// What the response views read: the live run, or a persisted history entry
 /// (`now_ms` is the elapsed reference; finished runs carry `ended_ms`, so a
@@ -74,6 +74,12 @@ impl Workspace {
             .as_deref()
             .and_then(|id| self.history.entries.iter().find(|e| e.id == id));
 
+        // Compare renders with or without a current view — it is its own
+        // branch (side B is whatever the pane would show, side A the pin).
+        if self.response_tab == 4 {
+            return self.render_compare_pane(cx);
+        }
+
         let (view, rerun) = if let Some(entry) = history_entry {
             (
                 RunView {
@@ -115,7 +121,8 @@ impl Workspace {
                 .child(Tab::new().label("Stream"))
                 .child(Tab::new().label("Timeline"))
                 .child(Tab::new().label("Raw"))
-                .child(Tab::new().label("Metrics"));
+                .child(Tab::new().label("Metrics"))
+                .child(Tab::new().label("Compare"));
             return v_flex()
                 .size_full()
                 .min_h_0()
@@ -136,7 +143,8 @@ impl Workspace {
             .child(Tab::new().label("Stream"))
             .child(Tab::new().label("Timeline"))
             .child(Tab::new().label("Raw"))
-            .child(Tab::new().label("Metrics"));
+            .child(Tab::new().label("Metrics"))
+            .child(Tab::new().label("Compare"));
 
         // Suffix: history re-run + timestamp; md/txt toggle on the Stream tab.
         let mut suffix = h_flex().gap_1();
@@ -427,6 +435,299 @@ impl Workspace {
             .child(div().flex_1().min_h_0().px_4().pb_4().child(chart))
             .into_any_element()
     }
+
+    // ---- compare (A/B) ---------------------------------------------------
+
+    /// The Compare tab: side A is the pinned snapshot, side B is whatever the
+    /// response pane would show (the selected history entry, else the live
+    /// run — so a fresh Send streams against the pin in real time).
+    fn render_compare_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let b_entry = self
+            .selected_history
+            .as_deref()
+            .and_then(|id| self.history.entries.iter().find(|e| e.id == id));
+        let b_run = if b_entry.is_none() {
+            self.run.as_ref()
+        } else {
+            None
+        };
+        let b = b_entry
+            .map(SideInfo::from_entry)
+            .or_else(|| b_run.map(SideInfo::from_run));
+        let pinned = self.pinned_run.as_ref();
+        // Terminal runs only: a partial stream would read as "done".
+        let can_pin = b_entry.is_some()
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.status != RunStatus::Streaming);
+
+        let tabs = TabBar::new("response-tabs")
+            .selected_index(4)
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.response_tab = *index;
+                cx.notify();
+            }))
+            .child(Tab::new().label("Stream"))
+            .child(Tab::new().label("Timeline"))
+            .child(Tab::new().label("Raw"))
+            .child(Tab::new().label("Metrics"))
+            .child(Tab::new().label("Compare"))
+            .suffix(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("compare-pin")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Pin)
+                            .tooltip("pin current as A")
+                            .disabled(!can_pin)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pin_current(cx);
+                            })),
+                    )
+                    .when(pinned.is_some(), |suffix| {
+                        suffix.child(
+                            Button::new("compare-clear")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::PinOff)
+                                .tooltip("clear A")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_pin(cx);
+                                })),
+                        )
+                    }),
+            );
+
+        let body = if let Some(pinned_entry) = pinned {
+            let a = SideInfo::from_entry(pinned_entry);
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(Self::compare_metrics_table(&a, b.as_ref(), cx))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(Self::compare_text_pane(
+                            "A",
+                            Some(&a),
+                            &self.compare_a_scroll,
+                            cx,
+                        ))
+                        .child(
+                            Self::compare_text_pane("B", b.as_ref(), &self.compare_b_scroll, cx)
+                                .border_l_1()
+                                .border_color(cx.theme().border),
+                        ),
+                )
+        } else {
+            // No pin yet: the suffix pin is the action, this is the hint.
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Icon::new(IconName::Columns2).text_color(cx.theme().muted_foreground))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("pin the current run to compare"),
+                )
+        };
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .child(tabs)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// A/B metrics: one row per metric, A and B columns, signed delta on B
+    /// (green/red only where better has a direction — latency and tok/s).
+    fn compare_metrics_table(a: &SideInfo, b: Option<&SideInfo>, cx: &Context<Self>) -> Div {
+        let av = MetricVals::of(a);
+        let bv = b.map(MetricVals::of);
+        let b_val = |f: fn(&MetricVals) -> f64| bv.as_ref().map(f);
+
+        let mut rows = vec![
+            metric_row(
+                "TTFT",
+                (av.ttft, false),
+                (bv.as_ref().and_then(|v| v.ttft), false),
+                MetricFmt::Ms,
+                Some(true),
+                cx,
+            ),
+            metric_row(
+                "total",
+                (Some(av.total), false),
+                (b_val(|v| v.total), false),
+                MetricFmt::Ms,
+                Some(true),
+                cx,
+            ),
+            metric_row(
+                "tok/s",
+                (Some(av.tps), false),
+                (b_val(|v| v.tps), false),
+                MetricFmt::Float1,
+                Some(false),
+                cx,
+            ),
+            metric_row(
+                "tokens",
+                (Some(av.tokens), av.estimated),
+                (
+                    b_val(|v| v.tokens),
+                    bv.as_ref().map(|v| v.estimated).unwrap_or(false),
+                ),
+                MetricFmt::Count,
+                None,
+                cx,
+            ),
+            metric_row(
+                "chunks",
+                (Some(av.chunks), false),
+                (b_val(|v| v.chunks), false),
+                MetricFmt::Count,
+                None,
+                cx,
+            ),
+        ];
+        if av.prompt.is_some() || bv.as_ref().and_then(|v| v.prompt).is_some() {
+            rows.push(metric_row(
+                "prompt tok",
+                (av.prompt, false),
+                (bv.as_ref().and_then(|v| v.prompt), false),
+                MetricFmt::Count,
+                None,
+                cx,
+            ));
+        }
+        if av.tools > 0 || bv.as_ref().is_some_and(|v| v.tools > 0) {
+            rows.push(metric_row(
+                "tool calls",
+                (Some(av.tools as f64), false),
+                (b_val(|v| v.tools as f64), false),
+                MetricFmt::Count,
+                None,
+                cx,
+            ));
+        }
+
+        let mut table = v_flex().gap_1().p_4().border_b_1();
+        table = table.border_color(cx.theme().border);
+        for row in rows {
+            table = table.child(row);
+        }
+        table
+    }
+
+    /// One compare column: badge + model header over its own scrollable text.
+    fn compare_text_pane(
+        badge: &str,
+        side: Option<&SideInfo>,
+        scroll: &ScrollHandle,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mono = cx.theme().mono_font_family.clone();
+        let header = h_flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .justify_center()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(badge.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_family(mono.clone())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(side.map(|s| s.model.to_string()).unwrap_or("—".into())),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(220.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(side.map(|s| s.sub()).unwrap_or_default()),
+            );
+        let body = if let Some(side) = side {
+            div()
+                .id("compare-scroll")
+                .track_scroll(scroll)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .vertical_scrollbar(scroll)
+                // Padding on the inner child, never on the scroller.
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .when_some(side.error.as_deref(), |col, error| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child(error.to_string()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono)
+                                .w_full()
+                                .child(side.text.to_string()),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("run or select a history entry"),
+                )
+                .into_any_element()
+        };
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(header)
+            .child(body)
+    }
 }
 
 fn no_run(cx: &Context<Workspace>) -> impl IntoElement {
@@ -512,4 +813,274 @@ fn stat(value: String, label: &str, cx: &Context<Workspace>) -> Div {
                 .text_color(cx.theme().muted_foreground)
                 .child(SharedString::from(label)),
         )
+}
+
+// ---- compare helpers ------------------------------------------------------
+
+/// One side of the compare view: borrowed display fields from a history
+/// entry (the pin, or a selected entry) or the live run.
+struct SideInfo<'a> {
+    model: &'a str,
+    status_word: &'static str,
+    clock: String,
+    /// Temperature rides the sub-line — the usual A/B knob.
+    temp: Option<f64>,
+    text: &'a str,
+    metrics: &'a MetricsAccumulator,
+    error: Option<String>,
+    /// Elapsed reference for a live run; finished sides pass 0.
+    now_ms: u64,
+}
+
+impl<'a> SideInfo<'a> {
+    fn from_entry(entry: &'a HistoryEntry) -> Self {
+        Self {
+            model: &entry.model,
+            status_word: match entry.status {
+                HistoryStatus::Ok => "done",
+                HistoryStatus::Failed => "failed",
+                HistoryStatus::Cancelled => "cancelled",
+            },
+            clock: sseva::core::history::format_clock(entry.ts_ms),
+            temp: entry.params.temperature,
+            text: &entry.text,
+            metrics: &entry.metrics,
+            error: entry.error.clone(),
+            now_ms: 0,
+        }
+    }
+
+    fn from_run(run: &'a RunState) -> Self {
+        Self {
+            model: &run.doc.model,
+            status_word: match run.status {
+                RunStatus::Streaming => "streaming",
+                RunStatus::Done => "done",
+                RunStatus::Failed => "failed",
+                RunStatus::Cancelled => "cancelled",
+            },
+            clock: sseva::core::history::format_clock(run.started_wall_ms),
+            temp: run.doc.params.temperature,
+            text: &run.text,
+            metrics: &run.metrics,
+            error: run.error.as_ref().map(RunError::summary),
+            now_ms: run.started.elapsed().as_millis() as u64,
+        }
+    }
+
+    /// Header sub-line: status · clock · temperature when set.
+    fn sub(&self) -> String {
+        let mut sub = format!("{} · {}", self.status_word, self.clock);
+        if let Some(temp) = self.temp {
+            sub.push_str(&format!(" · t {temp}"));
+        }
+        sub
+    }
+}
+
+/// The compare metrics of one side, as comparable f64s.
+struct MetricVals {
+    ttft: Option<f64>,
+    total: f64,
+    tps: f64,
+    tokens: f64,
+    estimated: bool,
+    chunks: f64,
+    prompt: Option<f64>,
+    tools: u64,
+}
+
+impl MetricVals {
+    fn of(side: &SideInfo) -> Self {
+        let (tokens, estimated) = side.metrics.completion_tokens();
+        Self {
+            ttft: side.metrics.ttft_ms().map(|ms| ms as f64),
+            total: side.metrics.total_ms(side.now_ms) as f64,
+            tps: side.metrics.tokens_per_sec(side.now_ms),
+            tokens: tokens as f64,
+            estimated,
+            chunks: side.metrics.chunk_count as f64,
+            prompt: side.metrics.prompt_tokens().map(|t| t as f64),
+            tools: side.metrics.tool_calls,
+        }
+    }
+}
+
+/// How a compare metric formats its value and delta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MetricFmt {
+    /// Milliseconds → `214ms` / `1.3s`.
+    Ms,
+    /// One decimal (tok/s).
+    Float1,
+    /// Plain integer count.
+    Count,
+}
+
+impl MetricFmt {
+    fn value(self, v: f64) -> String {
+        match self {
+            MetricFmt::Ms => fmt_ms(v as u64),
+            MetricFmt::Float1 => format!("{v:.1}"),
+            MetricFmt::Count => format!("{}", v as u64),
+        }
+    }
+}
+
+/// Whether B reads better, worse, or neutral next to A.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Better,
+    Worse,
+    Same,
+}
+
+/// Signed delta between A and B; `None` when equal.
+fn delta_str(fmt: MetricFmt, a: f64, b: f64) -> Option<String> {
+    if a == b {
+        return None;
+    }
+    let diff = b - a;
+    let sign = if diff < 0. { "-" } else { "+" };
+    Some(format!("{sign}{}", fmt.value(diff.abs())))
+}
+
+/// Tone of B relative to A along a better-direction axis.
+fn delta_tone(lower_is_better: bool, a: f64, b: f64) -> Tone {
+    if b == a {
+        return Tone::Same;
+    }
+    let better = if lower_is_better { b < a } else { b > a };
+    if better { Tone::Better } else { Tone::Worse }
+}
+
+/// One metrics-table row: label | A | B (+ delta). Values are `None` when the
+/// side lacks the metric (`—`); the bool marks a chars/4 estimated token
+/// count. `lower_is_better` colors the delta (latency vs throughput).
+fn metric_row(
+    label: &str,
+    a: (Option<f64>, bool),
+    b: (Option<f64>, bool),
+    fmt: MetricFmt,
+    lower_is_better: Option<bool>,
+    cx: &Context<Workspace>,
+) -> Div {
+    let cell = |(value, estimated): (Option<f64>, bool)| {
+        h_flex()
+            .items_baseline()
+            .gap_1()
+            .min_w_0()
+            .when_some(value, |cell, v| {
+                cell.child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(fmt.value(v)),
+                )
+            })
+            .when(value.is_none(), |cell| {
+                cell.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("—"),
+                )
+            })
+            .when(estimated, |cell| {
+                cell.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("est."),
+                )
+            })
+    };
+    let delta = match (a.0, b.0) {
+        (Some(av), Some(bv)) => {
+            delta_str(fmt, av, bv).map(|text| {
+                let tone = match lower_is_better {
+                    Some(lower) => delta_tone(lower, av, bv),
+                    // Counts have no better/worse axis — the delta stays muted.
+                    None => Tone::Same,
+                };
+                (text, tone)
+            })
+        }
+        _ => None,
+    };
+    h_flex()
+        .items_baseline()
+        .gap_3()
+        .child(
+            div()
+                .w(px(72.))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.to_string()),
+        )
+        // A takes the remaining half so the B column lines up across rows.
+        .child(cell(a).flex_1())
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_baseline()
+                .gap_1()
+                .child(cell(b))
+                .when_some(delta, |row, (text, tone)| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(match tone {
+                                Tone::Better => cx.theme().success,
+                                Tone::Worse => cx.theme().danger,
+                                Tone::Same => cx.theme().muted_foreground,
+                            })
+                            .child(text),
+                    )
+                }),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MetricFmt, Tone, delta_str, delta_tone};
+
+    #[test]
+    fn metric_fmt_values() {
+        assert_eq!(MetricFmt::Ms.value(214.), "214ms");
+        assert_eq!(MetricFmt::Ms.value(1300.), "1.3s");
+        assert_eq!(MetricFmt::Float1.value(42.14), "42.1");
+        assert_eq!(MetricFmt::Count.value(1204.), "1204");
+    }
+
+    #[test]
+    fn delta_signed_and_none_when_equal() {
+        // Faster B reads as a negative delta on latency metrics.
+        assert_eq!(
+            delta_str(MetricFmt::Ms, 214., 189.),
+            Some("-25ms".to_string())
+        );
+        assert_eq!(
+            delta_str(MetricFmt::Float1, 42.1, 51.3),
+            Some("+9.2".to_string())
+        );
+        assert_eq!(
+            delta_str(MetricFmt::Count, 100., 88.),
+            Some("-12".to_string())
+        );
+        assert_eq!(delta_str(MetricFmt::Ms, 100., 100.), None);
+    }
+
+    #[test]
+    fn delta_tone_follows_the_better_direction() {
+        // Latency: lower is better.
+        assert_eq!(delta_tone(true, 214., 189.), Tone::Better);
+        assert_eq!(delta_tone(true, 189., 214.), Tone::Worse);
+        // Throughput: higher is better.
+        assert_eq!(delta_tone(false, 42.1, 51.3), Tone::Better);
+        assert_eq!(delta_tone(false, 51.3, 42.1), Tone::Worse);
+        assert_eq!(delta_tone(true, 10., 10.), Tone::Same);
+    }
 }
