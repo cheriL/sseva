@@ -149,6 +149,29 @@ const TEXT_CAP: usize = 2 * 1024 * 1024;
 const RAW_CAP: usize = 2 * 1024 * 1024;
 const TIMELINE_CAP: usize = 10_000;
 
+/// Batch grid cap: at most six models fire at once.
+const BATCH_CAP: usize = 6;
+
+/// Toggle a model in the batch selection, capped — pure core for tests.
+fn toggle_batch(list: &mut Vec<String>, model: &str, cap: usize) {
+    if let Some(pos) = list.iter().position(|m| m == model) {
+        list.remove(pos);
+    } else if list.len() < cap {
+        list.push(model.to_string());
+    }
+}
+
+/// Models the batch menu offers: the fetched list, with the free-typed
+/// current model first when it isn't already in it.
+fn batch_candidates(current: &str, fetched: &[String]) -> Vec<String> {
+    let current = current.trim();
+    let mut list = fetched.to_vec();
+    if !current.is_empty() && !list.iter().any(|m| m == current) {
+        list.insert(0, current.to_string());
+    }
+    list
+}
+
 fn push_capped(buffer: &mut String, addition: &str, cap: usize) {
     if buffer.len() >= cap {
         return;
@@ -248,6 +271,13 @@ pub struct Workspace {
     pub(crate) model_options: Vec<String>,
     /// Current/last run (Send starts one; Stop cancels).
     pub(crate) run: Option<RunState>,
+    /// Batch grid runs: the same request fired at several models at once
+    /// (one RunState each; the Grid tab renders them side by side).
+    pub(crate) batch_runs: Vec<RunState>,
+    /// Grid-cell scroll handles, index-aligned with `batch_runs`.
+    grid_scrolls: Vec<ScrollHandle>,
+    /// Models selected for the next batch (session-only).
+    pub(crate) batch_models: Vec<String>,
     /// Run history (history.jsonl, newest first).
     pub(crate) history: HistoryStore,
     /// History entry shown read-only in the response pane (cleared by any
@@ -454,6 +484,9 @@ impl Workspace {
             ca_input,
             model_options: Vec::new(),
             run: None,
+            batch_runs: Vec::new(),
+            grid_scrolls: Vec::new(),
+            batch_models: Vec::new(),
             history: HistoryStore::load(),
             selected_history: None,
             pinned_run: None,
@@ -888,7 +921,10 @@ impl Workspace {
         matches!(
             self.run.as_ref().map(|run| run.status),
             Some(RunStatus::Streaming)
-        )
+        ) || self
+            .batch_runs
+            .iter()
+            .any(|run| run.status == RunStatus::Streaming)
     }
 
     pub(crate) fn send_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -935,9 +971,16 @@ impl Workspace {
         self.start_run(doc, window, cx);
     }
 
-    /// One send path for Send / ⌘R / history re-run. `doc` is the exact
-    /// snapshot to run (kept on the RunState for the history entry).
-    fn start_run(&mut self, doc: RequestDoc, window: &mut Window, cx: &mut Context<Self>) {
+    /// Spawn one runner + its consumer task for `doc`. `batch_ix` routes the
+    /// events to the grid cell instead of the single-run views. Shared by
+    /// Send / ⌘R / re-run and the batch grid.
+    fn spawn_run_state(
+        &self,
+        doc: RequestDoc,
+        batch_ix: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> RunState {
         let request = build_request(&doc);
         let protocol: Box<dyn Protocol> = match doc.protocol {
             ProtocolKind::ChatCompletions => Box::new(ChatCompletions),
@@ -958,8 +1001,11 @@ impl Workspace {
             while let Ok(event) = rx.recv().await {
                 let alive = cx
                     .update(|window, cx| {
-                        this.update(cx, |this, cx| this.apply_runner_event(event, window, cx))
-                            .is_ok()
+                        this.update(cx, |this, cx| match batch_ix {
+                            Some(ix) => this.apply_batch_event(ix, event, window, cx),
+                            None => this.apply_runner_event(event, window, cx),
+                        })
+                        .is_ok()
                     })
                     .unwrap_or(false);
                 if !alive {
@@ -967,8 +1013,7 @@ impl Workspace {
                 }
             }
         });
-        self.selected_history = None; // the response pane follows the live run
-        self.run = Some(RunState {
+        RunState {
             status: RunStatus::Streaming,
             response_status: None,
             response_headers: Vec::new(),
@@ -985,10 +1030,49 @@ impl Workspace {
             recorded: false,
             cancel,
             task: Some(task),
-        });
+        }
+    }
+
+    /// One send path for Send / ⌘R / history re-run. `doc` is the exact
+    /// snapshot to run (kept on the RunState for the history entry).
+    fn start_run(&mut self, doc: RequestDoc, window: &mut Window, cx: &mut Context<Self>) {
+        let run = self.spawn_run_state(doc, None, window, cx);
+        self.selected_history = None; // the response pane follows the live run
+        self.run = Some(run);
         cx.notify();
     }
 
+    /// Fire the current request at every selected model at once. The runs
+    /// land in the Grid tab (one cell each) and in history individually —
+    /// each entry re-runs on its own model.
+    pub(crate) fn start_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_streaming() || self.batch_models.is_empty() {
+            return;
+        }
+        let Some(base) = self.selected_doc().cloned() else {
+            return;
+        };
+        self.batch_runs.clear();
+        self.grid_scrolls.clear();
+        for (ix, model) in self.batch_models.iter().enumerate() {
+            let mut doc = base.clone();
+            doc.model = model.clone();
+            let run = self.spawn_run_state(doc, Some(ix), window, cx);
+            self.batch_runs.push(run);
+            self.grid_scrolls.push(ScrollHandle::new());
+        }
+        self.selected_history = None;
+        self.response_tab = 5; // Grid
+        cx.notify();
+    }
+
+    /// Toggle a model in the next batch's selection (capped at BATCH_CAP).
+    pub(crate) fn toggle_batch_model(&mut self, model: &str, cx: &mut Context<Self>) {
+        toggle_batch(&mut self.batch_models, model, BATCH_CAP);
+        cx.notify();
+    }
+
+    /// Stop cancels every open stream: the single run and all batch cells.
     pub(crate) fn stop_run(&mut self, cx: &mut Context<Self>) {
         if let Some(run) = self.run.as_mut() {
             run.cancel.store(true, Ordering::Relaxed);
@@ -997,8 +1081,17 @@ impl Workspace {
                 run.status = RunStatus::Cancelled;
                 run.metrics.finish(run.started.elapsed().as_millis() as u64);
             }
+            Self::try_record(run, &mut self.history);
         }
-        self.record_history(cx);
+        for run in &mut self.batch_runs {
+            if run.status == RunStatus::Streaming {
+                run.cancel.store(true, Ordering::Relaxed);
+                run.task = None;
+                run.status = RunStatus::Cancelled;
+                run.metrics.finish(run.started.elapsed().as_millis() as u64);
+                Self::try_record(run, &mut self.history);
+            }
+        }
         cx.notify();
     }
 
@@ -1041,12 +1134,9 @@ impl Workspace {
         }
     }
 
-    /// Snapshot a finished run into history.jsonl (once per run; payload caps
-    /// applied by the store).
-    fn record_history(&mut self, cx: &mut Context<Self>) {
-        let Some(run) = self.run.as_mut() else {
-            return;
-        };
+    /// Record a terminal run into history.jsonl exactly once (payload caps
+    /// applied by the store). Shared by the single-run and batch paths.
+    fn try_record(run: &mut RunState, history: &mut HistoryStore) {
         if run.recorded
             || !matches!(
                 run.status,
@@ -1056,9 +1146,7 @@ impl Workspace {
             return;
         }
         run.recorded = true;
-        let entry = Self::run_entry(run);
-        self.history.push(entry);
-        cx.notify();
+        history.push(Self::run_entry(run));
     }
 
     /// Pin what the response pane is showing (the selected history entry, or
@@ -1091,6 +1179,8 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Feed one runner event into the single-run views (Stream/Timeline/
+    /// Raw/Compare-B autoscroll + history recording).
     fn apply_runner_event(
         &mut self,
         event: RunnerEvent,
@@ -1100,6 +1190,60 @@ impl Workspace {
         let Some(run) = self.run.as_mut() else {
             return;
         };
+        let scrolled = Self::apply_event(run, event, window, cx);
+        if scrolled {
+            // Pin to bottom only when the view actually overflows;
+            // scrolling non-overflowing content shifts it up and
+            // clips the first line.
+            if self.stream_scroll.max_offset().y > px(0.) {
+                self.stream_scroll.scroll_to_bottom();
+            }
+            if self.raw_scroll.max_offset().y > px(0.) {
+                self.raw_scroll.scroll_to_bottom();
+            }
+            if self.compare_b_scroll.max_offset().y > px(0.) {
+                self.compare_b_scroll.scroll_to_bottom();
+            }
+            if self.timeline_scroll.is_scrollable() {
+                self.timeline_scroll.scroll_to_bottom();
+            }
+        }
+        Self::try_record(run, &mut self.history);
+        cx.notify();
+    }
+
+    /// Batch twin of [`Self::apply_runner_event`]: grid cell `ix` gets the
+    /// event, its own autoscroll, and its own history entry.
+    fn apply_batch_event(
+        &mut self,
+        ix: usize,
+        event: RunnerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = self.batch_runs.get_mut(ix) else {
+            return;
+        };
+        let scrolled = Self::apply_event(run, event, window, cx);
+        if scrolled
+            && let Some(scroll) = self.grid_scrolls.get(ix)
+            && scroll.max_offset().y > px(0.)
+        {
+            scroll.scroll_to_bottom();
+        }
+        Self::try_record(run, &mut self.history);
+        cx.notify();
+    }
+
+    /// Apply one runner event to one run state — shared by the single-run
+    /// and batch consumers. Returns `true` when an SSE event arrived while
+    /// the run still streams (the caller autoscrolls its own views then).
+    fn apply_event(
+        run: &mut RunState,
+        event: RunnerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match event {
             RunnerEvent::Started { status, headers } => {
                 run.response_status = Some(status);
@@ -1181,21 +1325,7 @@ impl Workspace {
                     }
                 }
                 if run.status == RunStatus::Streaming {
-                    // Pin to bottom only when the view actually overflows;
-                    // scrolling non-overflowing content shifts it up and
-                    // clips the first line.
-                    if self.stream_scroll.max_offset().y > px(0.) {
-                        self.stream_scroll.scroll_to_bottom();
-                    }
-                    if self.raw_scroll.max_offset().y > px(0.) {
-                        self.raw_scroll.scroll_to_bottom();
-                    }
-                    if self.compare_b_scroll.max_offset().y > px(0.) {
-                        self.compare_b_scroll.scroll_to_bottom();
-                    }
-                    if self.timeline_scroll.is_scrollable() {
-                        self.timeline_scroll.scroll_to_bottom();
-                    }
+                    return true;
                 }
             }
             RunnerEvent::Done { elapsed_ms } => {
@@ -1224,8 +1354,7 @@ impl Workspace {
                 notify_run_failure(window, &error, cx);
             }
         }
-        self.record_history(cx);
-        cx.notify();
+        false
     }
 
     // ---- connection settings (status-bar gear) ----------------------------
@@ -1799,50 +1928,68 @@ impl Workspace {
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         // Layout explains: dot color + inline values, no labels.
-        let (dot, text) = match self.run.as_ref().map(|run| run.status) {
-            None => (cx.theme().success, "ready".to_string()),
-            Some(RunStatus::Streaming) => {
-                let run = self.run.as_ref().unwrap();
-                let now = run.started.elapsed().as_millis() as u64;
-                (
-                    cx.theme().primary,
+        let (dot, text) = if let Some(status) = self.run.as_ref().map(|run| run.status) {
+            match status {
+                RunStatus::Streaming => {
+                    let run = self.run.as_ref().unwrap();
+                    let now = run.started.elapsed().as_millis() as u64;
+                    (
+                        cx.theme().primary,
+                        format!(
+                            "streaming · {} · {:.1} tok/s",
+                            response_pane::fmt_secs(now),
+                            run.metrics.tokens_per_sec(now)
+                        ),
+                    )
+                }
+                RunStatus::Done => {
+                    let run = self.run.as_ref().unwrap();
+                    let now = run.started.elapsed().as_millis() as u64;
+                    (
+                        cx.theme().success,
+                        format!(
+                            "done · {} · {} · {:.1} tok/s",
+                            run.metrics
+                                .ttft_ms()
+                                .map(response_pane::fmt_ms)
+                                .unwrap_or_else(|| "—".into()),
+                            response_pane::fmt_secs(run.metrics.total_ms(now)),
+                            run.metrics.tokens_per_sec(now)
+                        ),
+                    )
+                }
+                RunStatus::Failed => (
+                    cx.theme().danger,
                     format!(
-                        "streaming · {} · {:.1} tok/s",
-                        response_pane::fmt_secs(now),
-                        run.metrics.tokens_per_sec(now)
+                        "failed · {}",
+                        self.run
+                            .as_ref()
+                            .unwrap()
+                            .error
+                            .as_ref()
+                            .map(RunError::summary)
+                            .unwrap_or_default()
                     ),
-                )
-            }
-            Some(RunStatus::Done) => {
-                let run = self.run.as_ref().unwrap();
-                let now = run.started.elapsed().as_millis() as u64;
-                (
-                    cx.theme().success,
-                    format!(
-                        "done · {} · {} · {:.1} tok/s",
-                        run.metrics
-                            .ttft_ms()
-                            .map(response_pane::fmt_ms)
-                            .unwrap_or_else(|| "—".into()),
-                        response_pane::fmt_secs(run.metrics.total_ms(now)),
-                        run.metrics.tokens_per_sec(now)
-                    ),
-                )
-            }
-            Some(RunStatus::Failed) => (
-                cx.theme().danger,
-                format!(
-                    "failed · {}",
-                    self.run
-                        .as_ref()
-                        .unwrap()
-                        .error
-                        .as_ref()
-                        .map(RunError::summary)
-                        .unwrap_or_default()
                 ),
-            ),
-            Some(RunStatus::Cancelled) => (cx.theme().muted_foreground, "cancelled".to_string()),
+                RunStatus::Cancelled => (cx.theme().muted_foreground, "cancelled".to_string()),
+            }
+        } else if self
+            .batch_runs
+            .iter()
+            .any(|run| run.status == RunStatus::Streaming)
+        {
+            // Batch progress: finished cells over the total.
+            let done = self
+                .batch_runs
+                .iter()
+                .filter(|run| run.status != RunStatus::Streaming)
+                .count();
+            (
+                cx.theme().primary,
+                format!("batch · {done}/{}", self.batch_runs.len()),
+            )
+        } else {
+            (cx.theme().success, "ready".to_string())
         };
         let mut bar = h_flex()
             .items_center()
@@ -2048,7 +2195,7 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::timeline_text;
+    use super::{batch_candidates, timeline_text, toggle_batch};
 
     /// Regression: delta summaries with embedded newlines must flatten to one
     /// line — an explicit `\n` breaks the line even under `nowrap`, grows the
@@ -2078,5 +2225,31 @@ mod tests {
         assert_eq!(text.chars().count(), 161);
         assert!(text.ends_with('…'));
         assert_eq!(timeline_text(None, None, "", true), "[DONE]");
+    }
+
+    #[test]
+    fn batch_toggle_adds_removes_and_caps() {
+        let mut list: Vec<String> = Vec::new();
+        toggle_batch(&mut list, "a", 2);
+        toggle_batch(&mut list, "b", 2);
+        toggle_batch(&mut list, "c", 2); // over the cap — dropped
+        assert_eq!(list, ["a", "b"]);
+        toggle_batch(&mut list, "a", 2); // toggling off frees the slot
+        assert_eq!(list, ["b"]);
+        toggle_batch(&mut list, "c", 2);
+        assert_eq!(list, ["b", "c"]);
+    }
+
+    #[test]
+    fn batch_candidates_prefix_the_typed_model() {
+        let fetched = vec!["glm-4.6".to_string(), "glm-4.5-air".to_string()];
+        // Already fetched: no duplicate row.
+        assert_eq!(batch_candidates("glm-4.6", &fetched).len(), 2);
+        // Free-typed: rides first.
+        let list = batch_candidates(" kimi-k2 ", &fetched);
+        assert_eq!(list.first().map(String::as_str), Some("kimi-k2"));
+        assert_eq!(list.len(), 3);
+        // Blank input adds nothing.
+        assert_eq!(batch_candidates("  ", &fetched).len(), 2);
     }
 }

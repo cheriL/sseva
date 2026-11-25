@@ -26,7 +26,7 @@ use sseva::core::request::{
     AuthHeaderKind, DraftMessage, Role, build_body, build_url, parse_body, request_headers,
 };
 
-use super::Workspace;
+use super::{Workspace, batch_candidates};
 
 pub(super) fn valid_f64(text: &str, _: &mut App) -> bool {
     let text = text.trim();
@@ -888,6 +888,76 @@ impl Workspace {
                             }),
                     ),
             )
+            // Batch: fire the same request at several models at once — the
+            // menu toggles models (✓ prefix, capped), the run row fires.
+            .child({
+                let selected = self.batch_models.clone();
+                let current = self.model_input.read(cx).value().to_string();
+                let options = self.model_options.clone();
+                Button::new("batch-run")
+                    .outline()
+                    .flex_shrink_0()
+                    .icon(IconName::Layers)
+                    .tooltip("batch — run several models side by side")
+                    .when(!selected.is_empty(), |button| {
+                        button.label(selected.len().to_string())
+                    })
+                    .disabled(self.selected.is_none())
+                    .dropdown_menu({
+                        let weak = weak.clone();
+                        move |menu, _, _| {
+                            let candidates = batch_candidates(&current, &options);
+                            if candidates.is_empty() {
+                                // Informational row only — fetch models (↻)
+                                // first; fetch errors surface as a toast.
+                                return menu.item(
+                                    PopupMenuItem::new("no models fetched yet")
+                                        .on_click(|_, _, _| {}),
+                                );
+                            }
+                            let mut menu = menu;
+                            for model in &candidates {
+                                let weak = weak.clone();
+                                let model = model.clone();
+                                let checked = selected.contains(&model);
+                                let label = if checked {
+                                    format!("✓ {model}")
+                                } else {
+                                    model.clone()
+                                };
+                                menu = menu.item(PopupMenuItem::new(label).on_click(
+                                    move |_, _, cx| {
+                                        if let Some(this) = weak.upgrade() {
+                                            this.update(cx, |this, cx| {
+                                                this.toggle_batch_model(&model, cx);
+                                            });
+                                        }
+                                    },
+                                ));
+                            }
+                            if !selected.is_empty() {
+                                let weak = weak.clone();
+                                let n = selected.len();
+                                menu = menu.item(PopupMenuItem::separator()).item(
+                                    PopupMenuItem::new(format!(
+                                        "run · {n} model{}",
+                                        if n == 1 { "" } else { "s" }
+                                    ))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            if let Some(this) = weak.upgrade() {
+                                                this.update(cx, |this, cx| {
+                                                    this.start_batch(window, cx);
+                                                });
+                                            }
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        }
+                    })
+            })
             .child(if self.is_streaming() {
                 // Send becomes Stop while a run is open.
                 Button::new("stop")

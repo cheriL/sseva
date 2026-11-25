@@ -80,6 +80,11 @@ impl Workspace {
             return self.render_compare_pane(cx);
         }
 
+        // The grid renders its own batch runs — independent of the views.
+        if self.response_tab == 5 {
+            return self.render_grid_pane(cx);
+        }
+
         let (view, rerun) = if let Some(entry) = history_entry {
             (
                 RunView {
@@ -122,7 +127,8 @@ impl Workspace {
                 .child(Tab::new().label("Timeline"))
                 .child(Tab::new().label("Raw"))
                 .child(Tab::new().label("Metrics"))
-                .child(Tab::new().label("Compare"));
+                .child(Tab::new().label("Compare"))
+                .child(Tab::new().label("Grid"));
             return v_flex()
                 .size_full()
                 .min_h_0()
@@ -144,7 +150,8 @@ impl Workspace {
             .child(Tab::new().label("Timeline"))
             .child(Tab::new().label("Raw"))
             .child(Tab::new().label("Metrics"))
-            .child(Tab::new().label("Compare"));
+            .child(Tab::new().label("Compare"))
+            .child(Tab::new().label("Grid"));
 
         // Suffix: history re-run + timestamp; md/txt toggle on the Stream tab.
         let mut suffix = h_flex().gap_1();
@@ -473,6 +480,7 @@ impl Workspace {
             .child(Tab::new().label("Raw"))
             .child(Tab::new().label("Metrics"))
             .child(Tab::new().label("Compare"))
+            .child(Tab::new().label("Grid"))
             .suffix(
                 h_flex()
                     .gap_1()
@@ -727,6 +735,154 @@ impl Workspace {
             .min_h_0()
             .child(header)
             .child(body)
+    }
+
+    // ---- batch grid ------------------------------------------------------
+
+    /// The Grid tab: one cell per batch run (the same request fired at
+    /// several models), streaming side by side. Empty until a batch is
+    /// fired from the connection row's Layers menu.
+    fn render_grid_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tabs = TabBar::new("response-tabs")
+            .selected_index(5)
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.response_tab = *index;
+                cx.notify();
+            }))
+            .child(Tab::new().label("Stream"))
+            .child(Tab::new().label("Timeline"))
+            .child(Tab::new().label("Raw"))
+            .child(Tab::new().label("Metrics"))
+            .child(Tab::new().label("Compare"))
+            .child(Tab::new().label("Grid"));
+
+        let body = if self.batch_runs.is_empty() {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Icon::new(IconName::LayoutGrid).text_color(cx.theme().muted_foreground))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("pick models and run a batch"),
+                )
+                .into_any_element()
+        } else {
+            // Cells share the row, shrink to a floor, and the row scrolls
+            // horizontally past that (many models at once).
+            let mut row = h_flex()
+                .flex_1()
+                .min_h_0()
+                .gap_2()
+                .p_2()
+                .overflow_x_scrollbar();
+            for (ix, (run, scroll)) in self.batch_runs.iter().zip(&self.grid_scrolls).enumerate() {
+                row = row.child(Self::grid_cell(ix, run, scroll, cx));
+            }
+            row.into_any_element()
+        };
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .child(tabs)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// One grid cell: status dot + model header over its own scrollable
+    /// text, with an inline metrics footer (`TTFT · total · tok/s`).
+    fn grid_cell(ix: usize, run: &RunState, scroll: &ScrollHandle, cx: &Context<Self>) -> Div {
+        let mono = cx.theme().mono_font_family.clone();
+        let dot = match run.status {
+            RunStatus::Streaming => cx.theme().primary,
+            RunStatus::Done => cx.theme().success,
+            RunStatus::Failed => cx.theme().danger,
+            RunStatus::Cancelled => cx.theme().muted_foreground,
+        };
+        let now = run.started.elapsed().as_millis() as u64;
+        let summary = format!(
+            "{} · {} · {:.1} tok/s",
+            run.metrics
+                .ttft_ms()
+                .map(fmt_ms)
+                .unwrap_or_else(|| "—".into()),
+            fmt_secs(run.metrics.total_ms(now)),
+            run.metrics.tokens_per_sec(now),
+        );
+        v_flex()
+            .flex_1()
+            .min_w(px(280.))
+            .min_h_0()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(div().size(px(6.)).rounded_full().bg(dot).flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_family(mono.clone())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(run.doc.model.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("grid-scroll-{ix}")))
+                    .track_scroll(scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .vertical_scrollbar(scroll)
+                    // Padding on the inner child, never on the scroller.
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .p_3()
+                            .when_some(run.error.as_ref().map(RunError::summary), |col, error| {
+                                col.child(
+                                    div().text_xs().text_color(cx.theme().danger).child(error),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono)
+                                    .w_full()
+                                    .child(run.text.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(summary),
+                    ),
+            )
     }
 }
 
